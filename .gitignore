@@ -1,0 +1,15 @@
+# Reference web project (cloned for design reference only)
+refweb/
+
+# Dashboard runtime data
+dashboard/logs/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Editors / tools
+.vscode/
+.claude/

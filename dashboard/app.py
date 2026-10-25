@@ -5,7 +5,7 @@ Receiver (Glyph C6) --WiFi/HTTP--> this Flask server --SSE--> browser dashboard.
 Endpoints
   POST /api/telemetry   receiver posts one compact JSON packet from the CanSat
   GET  /api/commands    receiver polls for pending uplink commands (also its heartbeat)
-  POST /api/command     dashboard queues a command  {"relay":0|1}, {"servo":0-180} or {"cal":1} (zero altitude)
+  POST /api/command     dashboard queues a command  {"relay":0|1}, {"servo":0-180}, {"cal":1} (calibrate + re-arm), {"deploy":1}, {"autodeploy":0|1}, {"buzzer":0|1}, {"apogee":metres, 0 = off}
   GET  /api/stream      Server-Sent Events: realtime telemetry + status
   GET  /api/history     recent packets
   GET  /api/status      link / counters
@@ -47,9 +47,9 @@ KEYMAP = {
     "n": "seq", "bt": "temp_bmp", "p": "pressure", "a": "altitude",
     "dt": "temp_dht", "h": "humidity", "mq": "mq135",
     "ax": "acc_x", "ay": "acc_y", "az": "acc_z",
-    "gx": "gyro_x", "gy": "gyro_y", "gz": "gyro_z",
     "la": "lat", "lo": "lon", "ga": "gps_alt", "s": "sats",
     "v": "bus_v", "i": "current_ma", "r": "relay", "sv": "servo",
+    "st": "state", "ad": "auto_deploy", "tg": "target_apogee",
 }
 
 lock = threading.Lock()
@@ -170,6 +170,19 @@ def post_command():
         cmd = {"r": int(body["relay"])}
     elif body.get("cal"):
         cmd = {"cal": 1}
+    elif body.get("deploy"):
+        cmd = {"dep": 1}
+    elif "autodeploy" in body and body["autodeploy"] in (0, 1, True, False):
+        cmd = {"ad": int(body["autodeploy"])}
+    elif "buzzer" in body and body["buzzer"] in (0, 1, True, False):
+        cmd = {"bz": int(body["buzzer"])}
+    elif "apogee" in body:
+        try:
+            v = float(body["apogee"])
+            if 0 <= v <= 10000:
+                cmd = {"tg": round(v)}
+        except (TypeError, ValueError):
+            pass
     elif "servo" in body:
         try:
             cmd = {"sv": max(0, min(180, int(body["servo"])))}

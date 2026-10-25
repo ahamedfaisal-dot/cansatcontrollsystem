@@ -53,14 +53,15 @@ The ESP32 DevKit has a **VIN** pin that carries the 5 V from USB (or accepts 5 V
 | `D23` | 23 | SD MO (MOSI) |
 | `D5` | 5 | SD CS |
 | `D34` | 34 | MQ135 AO (through divider, input-only ADC1 pin) |
-| `D4` | 4 | DHT11 data |
+| `D14` | 14 | DHT11 data |
 | `D13` | 13 | Relay transistor (BC547 base via 1k) |
 | `D27` | 27 | Servo signal |
+| `D33` | 33 | Buzzer (+) |
 | `3V3` | - | 3.3 V sensors |
 | `VIN` | - | 5 V: E220, MQ135, servo, relay coil |
 | `GND` | - | common ground for everything |
 
-Not used (leave free): `D0, D2, D12, D15` (boot strapping), `D35, VP, VN` (input only), `D14, D32, D33`.
+Not used (leave free): `D0, D2, D12, D15` (boot strapping), `D35, VP, VN` (input only), `D4, D32`.
 Pins `RX0/TX0` stay free for USB serial (do not connect anything there).
 
 ### I2C modules (all share SDA/SCL, power from 3V3)
@@ -122,7 +123,7 @@ Same pins as your original working ESP32 test code. Attach the antenna before po
 |---|---|
 | VCC | `3V3` |
 | GND | `GND` |
-| DATA | `D4` (+ 10k pull-up to 3V3 if the module has none) |
+| DATA | `D14` (+ 10k pull-up to 3V3 if the module has none) |
 
 ### MQ135 (needs a voltage divider)
 
@@ -147,6 +148,19 @@ load on relay COM / NO contacts
 
 BC547 pinout (flat side facing you, legs down): C - B - E.
 
+### Buzzer (active buzzer)
+
+| Buzzer | Connection |
+|---|---|
+| + (long leg) | `D33` |
+| - | `GND` |
+
+Use an **active** buzzer (beeps by itself when powered, 3 to 5 V). A small one draws well under 20 mA, which the pin can drive directly. For a louder or higher-current buzzer, drive it through a BC547 like the relay (D33 -> 1k -> base, emitter to GND, buzzer between VIN and collector).
+
+- **Boot self-test:** one long beep = BMP180, MPU6050 and INA219 all found. Three short beeps = at least one is missing (see the Serial Monitor).
+- **Landing beacon:** the CanSat plays **beep beep** (two short beeps, a pause, repeat) after the flight state reaches *landed* which is the moment of impact. Useful for finding it.
+- **From the dashboard:** the Buzzer row in Commands turns the beacon on or off (`{"bz":1}` / `{"bz":0}`). Off also silences the automatic landing beacon. Calibrate and re-arm resets it.
+
 ### Servo
 
 | Servo | Connection |
@@ -156,6 +170,8 @@ BC547 pinout (flat side facing you, legs down): C - B - E.
 | GND (brown/black) | `GND` |
 
 Add a 470 uF capacitor across servo 5V/GND. If the board resets when the servo moves, use a separate 5V supply with common GND.
+
+The servo is the parachute / payload release: it starts at the **locked** position (0 degrees) and turns to **90 degrees** at apogee (see *Flight control* below). Mount the horn so that 0 degrees holds the release and 90 degrees frees it.
 
 ### Power notes
 - `3V3` pin: BMP180, MPU6050, INA219, DHT11, GPS, SD.
@@ -190,7 +206,7 @@ CanSat (ESP32 TX, JSON over LoRa) -> RX Glyph C6 -> WiFi HTTP POST -> Flask dash
 
 ```json
 {"n":12,"bt":25.3,"p":101325,"a":12.3,"dt":25,"h":45,"mq":512,"ax":0.12,"ay":0.03,"az":9.81,
- "gx":0.0,"gy":0.0,"gz":0.0,"la":12.345678,"lo":77.123456,"ga":123,"s":8,"v":4.95,"i":120,"r":0,"sv":90}
+ "la":12.345678,"lo":77.123456,"ga":123,"s":8,"v":4.95,"i":120,"r":0,"sv":0,"st":1,"ad":1}
 ```
 
 | Key | Meaning | Key | Meaning |
@@ -201,27 +217,83 @@ CanSat (ESP32 TX, JSON over LoRa) -> RX Glyph C6 -> WiFi HTTP POST -> Flask dash
 | `a` | altitude m above the launch pad (calibrated) | `v` | bus voltage V |
 | `dt`,`h` | DHT11 temp C / humidity % | `i` | current mA |
 | `mq` | MQ135 raw ADC | `r` | relay state |
-| `ax..az`,`gx..gz` | MPU6050 accel / gyro | `sv` | servo angle |
+| `ax`,`ay`,`az` | MPU6050 acceleration, calibrated (gyro is not sent) | `sv` | servo angle |
+| `st` | flight state 0 pad, 1 ascent, 2 descent, 3 landed | `ad` | auto deploy 1 on / 0 off |
+| `tg` | target apogee in metres (0 = off) | | |
 
-Keys are short to stay inside the E220's 200-byte sub-packet. The same data is also logged to `/cansat.csv` on the SD card. **A value that is not available is left out of the packet** (and is an empty cell in the CSV), never sent as 0: for example `la`, `lo` and `ga` are only sent while the GPS has a fix less than 5 s old, `ax..gz` only if the MPU6050 answers, and `bt`, `p`, `a` only if the BMP180 works.
+Keys are short to stay inside the E220's 200-byte sub-packet. **Gyro data is not sent** (acceleration is enough). The same data is also logged to `/flight.csv` on the SD card. **A value that is not available is left out of the packet** (and is an empty cell in the CSV), never sent as 0: for example `la`, `lo` and `ga` are only sent while the GPS has a fix less than 5 s old, `ax`, `ay`, `az` only if the MPU6050 answers, and `bt`, `p`, `a` only if the BMP180 works.
 
-Uplink commands are JSON too: `{"r":1}` (relay on), `{"r":0}`, `{"sv":90}` (servo), `{"cal":1}` (zero altitude).
+Uplink commands (JSON lines, sent from the dashboard):
 
-### Altitude calibration (BMP180)
+| Command | Action |
+|---|---|
+| `{"cal":1}` | Calibrate altitude + accelerometer and re-arm (refused while in flight) |
+| `{"dep":1}` | Move the servo to the deploy position now |
+| `{"ad":1}` / `{"ad":0}` | Auto deploy at apogee on / off |
+| `{"tg":500}` | Target apogee in metres above the pad (0 = off). Only accepted on the pad or after landing. |
+| `{"sv":90}` | Move the servo to an angle |
+| `{"r":1}` / `{"r":0}` | Relay on / off |
+| `{"bz":1}` / `{"bz":0}` | Buzzer beacon on / off |
+
+---
+
+## Calibration
+
+All of this runs automatically at power-on and again when you press **Calibrate and re-arm** on the dashboard. **Do it on the launch pad with the CanSat standing still, MPU6050 Z axis vertical.**
+
+### Altitude (BMP180)
 The altitude in the packet is **height above the launch pad**, not above sea level, so weather and the site's elevation do not matter.
 
-- **At boot:** the TX averages 40 pressure readings (outliers trimmed) and stores that as the pad pressure. Power it on at the launch site, on the pad, and wait about 2 s before closing the can.
-- **Re-zero any time:** press **ZERO ALT** in the dashboard (sends `{"cal":1}`). Do this on the pad just before launch. The new pad pressure is saved to flash.
-- **Reset protection:** the pad pressure is stored in flash. If the board resets in flight, the pressure at boot differs from the saved one by more than 3 hPa (~25 m), so the TX keeps the saved pad reference instead of zeroing in mid-air. Because of this, if you move to a new site more than ~25 m different in height, press ZERO ALT once.
+- **At boot / on Calibrate:** the TX averages 40 pressure readings (outliers trimmed) and stores that as the pad pressure in flash. Power it on at the launch site, on the pad, and wait about 2 s before closing the can.
+- **Reset protection:** if the board resets in flight, the pressure at boot differs from the saved one by more than 3 hPa (~25 m), so the TX keeps the saved pad reference instead of zeroing in mid-air. If you move to a new site more than ~25 m different in height, press **Calibrate and re-arm** once.
 - **Filtering:** BMP180 runs in ultra-high-resolution mode, sampled at 10 Hz, median of the last 5 samples, so spikes are rejected with only ~0.25 s lag.
 - **Formula:** `h = 44330 * (1 - (P / P_pad)^0.190295)`.
-- The packet's `p` field is still the filtered absolute pressure, and `ga` is the GPS altitude above sea level.
+- The packet's `p` field is the filtered absolute pressure, and `ga` is the GPS altitude above sea level.
+
+### Acceleration (MPU6050)
+With the CanSat still, the sketch averages 100 readings and computes the offsets so that **X = 0, Y = 0, Z = 1 g (9.81 m/s2)**. The offsets are stored in flash and subtracted from every reading, so pitch, roll and total acceleration on the dashboard start from a correct zero.
+
+- It is skipped (and the saved offsets are used) if the CanSat is moving, or if the Z axis is not vertical. The Serial Monitor says which.
+- Range is +-8 g (4096 LSB per g), so a ground impact and the launch acceleration are not clipped.
+
+### Other sensors
+Fixed corrections at the top of `tx_esp32.ino`. Measure the sensor against a trusted reference, then enter `reference - reading`:
+
+| Constant | Corrects |
+|---|---|
+| `CAL_BMP_TEMP_OFFSET_C` | BMP180 temperature |
+| `CAL_DHT_TEMP_OFFSET_C`, `CAL_DHT_HUM_OFFSET` | DHT11 temperature and humidity |
+| `CAL_PRESS_OFFSET_PA` | reported pressure (altitude is unaffected) |
+| `CAL_VOLT_SCALE`, `CAL_VOLT_OFFSET` | INA219 voltage = reading * scale + offset (check with a multimeter) |
+| `CAL_CURRENT_OFFSET_MA` | INA219 current zero offset |
+
+The MQ135 value is a raw ADC reading and is not calibrated to ppm.
+
+---
+
+## Flight control (servo at apogee)
+
+The TX tracks the flight with the calibrated altitude (10 samples per second). The phase is sent in every packet (`st`) and shown on the dashboard.
+
+| State | Meaning | How it is detected |
+|---|---|---|
+| 0 On pad | armed, servo locked (0 deg) | after power-on / calibrate |
+| 1 Ascent | launched | altitude above `LAUNCH_ALT_M` (15 m) |
+| 2 Descent | apogee passed | altitude has stayed more than `APOGEE_DROP_M` (3 m) below the highest point for `APOGEE_CONFIRM` (5) samples in a row (0.5 s). **Servo turns to 90 deg here.** |
+| 3 Landed | on the ground | **Impact:** total acceleration above `IMPACT_G` (3 g), checked every 20 ms during descent. **Or** the altitude has stopped changing (under 1 m per 2 s) for 2.5 s. Both only count after falling at least 20 m below the apogee (60% of it on low flights), so the apogee itself is never mistaken for landing. The buzzer starts beeping at once. |
+
+- **Target apogee (entered on the web):** type the altitude in metres in *Command & Control > Target apogee* and press Set. The CanSat stores it in flash and reports it back (`tg`), and the dashboard shows it as a dashed line on the altitude chart. During ascent, the moment the calibrated altitude reaches it the state goes to *Descent* and the servo turns to 90 deg. The natural apogee detection (altitude falling 3 m below the highest point) stays active as a backup, so whichever happens first deploys. 0 or *Disable* turns the target off. It cannot be changed in flight.
+- **Safety:** auto deploy cannot trigger on the pad, because it only becomes possible after the altitude has risen above 15 m.
+- **Reset protection:** the deployed state is saved in flash. If the board resets after deployment, the servo stays at 90 deg and does not re-lock. Calibrate and re-arm (on the pad) locks it again.
+- **Calibrate is refused in flight** (states 1 and 2), so a mistaken click cannot re-lock the servo.
+- **Dashboard:** *Deploy servo now* tests the servo on the ground. *Auto deploy* turns the apogee release on or off. The thresholds are `#define`s at the top of `tx_esp32.ino`; change them to match your flight (for a low test flight, reduce `LAUNCH_ALT_M`).
+- A BMP180 reads to about 1 m at best, which is why the drop threshold is 3 m and must hold for half a second.
 
 ---
 
 ## Flask dashboard (`dashboard/`)
 
-Features: 8 realtime charts, 3D attitude model, local GPS track plot, attitude indicator, link/packet-loss status, packet log, relay/servo control, CSV export (also auto-logged to `dashboard/logs/`).
+Design follows the Team Vikram reference ground station (logo, mission strip, tabs) on the **Red Horizon** background (`dashboard/static/assets/red-horizon-bg.webp`: black glass panels, red accents, HUD corner brackets). A **Light theme** button switches to the light version; the choice is remembered in the browser. Tabs: **Dashboard**, **Live Location**, **Data & Events**. Features: live telemetry sidebar, altitude / vertical speed / temperature / pressure / acceleration / air quality / battery charts, 3D CanSat orientation model, flight state machine, GPS track, packet-loss stats, uplink command panel, CSV export (also auto-logged to `dashboard/logs/`).
 
 ```
 cd dashboard
