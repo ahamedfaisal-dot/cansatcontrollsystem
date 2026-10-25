@@ -7,7 +7,7 @@
 const char *WIFI_SSID = "OPPO F29 5G j6vn";
 const char *WIFI_PASS = "12345678";
 // IP of the PC running dashboard/app.py (same WiFi). Find it with `ipconfig`.
-const char *SERVER = "http://10.174.166.198:5000";
+const char *SERVER = "http://10.174.166.198                                                                                                                                                                                                   :5000";
 // -------------------------------------------------
 
 // E220 TXD -> board RX pin (GPIO17), E220 RXD -> board TX pin (GPIO16)
