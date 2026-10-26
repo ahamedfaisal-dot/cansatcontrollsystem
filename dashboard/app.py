@@ -5,7 +5,7 @@ Receiver (Glyph C6) --WiFi/HTTP--> this Flask server --SSE--> browser dashboard.
 Endpoints
   POST /api/telemetry   receiver posts one compact JSON packet from the CanSat
   GET  /api/commands    receiver polls for pending uplink commands (also its heartbeat)
-  POST /api/command     dashboard queues a command  {"relay":0|1}, {"servo":0-180}, {"cal":1} (calibrate + re-arm), {"deploy":1}, {"autodeploy":0|1}, {"buzzer":0|1}, {"apogee":metres, 0 = off}
+  POST /api/command     dashboard queues a command  {"relay":0|1}, {"servo":0-180}, {"cal":1} (calibrate + re-arm), {"deploy":1}, {"autodeploy":0|1}, {"buzzer":0|1}, {"release":metres, 0 = open right after the drop}, {"sdclear":1}
   GET  /api/stream      Server-Sent Events: realtime telemetry + status
   GET  /api/history     recent packets
   GET  /api/status      link / counters
@@ -49,14 +49,19 @@ KEYMAP = {
     "ax": "acc_x", "ay": "acc_y", "az": "acc_z",
     "la": "lat", "lo": "lon", "ga": "gps_alt", "s": "sats",
     "v": "bus_v", "i": "current_ma", "r": "relay", "sv": "servo",
-    "st": "state", "ad": "auto_deploy", "tg": "target_apogee",
+    "st": "state", "ad": "auto_deploy", "tg": "release_alt", "sc": "sd_clears",
 }
 
 lock = threading.Lock()
 history = deque(maxlen=3000)
 subscribers = set()
-commands = deque()
+RETRY_S = 4              # a command is re-sent every 4 s until the CanSat reports the new value
+# command key -> telemetry field that confirms it (None = no way to confirm, sent twice)
+ACK_FIELD = {"r": "relay", "sv": "servo", "ad": "auto_deploy", "tg": "release_alt", "dep": "servo", "sdc": "sd_clears", "cal": None, "bz": None}
+pending = {}             # key -> {"cmd", "expect", "tries", "max", "next", "desc"}
 state = {
+    "cmd_failed": 0,
+    "last_failed": None,
     "packets": 0,
     "lost": 0,
     "bad": 0,
@@ -89,7 +94,9 @@ def build_status():
         "link_ok": lp is not None and now - lp < LINK_TIMEOUT_S,
         "rx_online": rp is not None and now - rp < RX_TIMEOUT_S,
         "last_packet_age": round(now - lp, 1) if lp else None,
-        "pending_commands": len(commands),
+        "pending_commands": len(pending),
+        "cmd_failed": state["cmd_failed"],
+        "last_failed": state["last_failed"],
         "server_time": int(now * 1000),
     }
 
@@ -145,6 +152,13 @@ def telemetry():
         state["last_packet_t"] = time.time()
         history.append(p)
         log_csv(p)
+        for key in list(pending):
+            exp = pending[key]["expect"]
+            if exp:
+                got = p.get(exp[0])
+                # "at least" for counters (a repeated command may count twice), exact match for everything else
+                if got is not None and ((got >= exp[1]) if len(exp) > 2 else (got == exp[1])):
+                    del pending[key]
         status = build_status()
 
     publish("telemetry", p)
@@ -154,11 +168,24 @@ def telemetry():
 
 @app.get("/api/commands")
 def get_commands():
-    """Receiver polls this; acts as its heartbeat too."""
+    """Receiver polls this (it is also its heartbeat). Commands stay pending and are handed out again every
+    RETRY_S seconds until a telemetry packet confirms them, because a single LoRa uplink can be lost."""
+    now = time.time()
+    out = []
     with lock:
-        state["last_rx_poll_t"] = time.time()
-        out = list(commands)
-        commands.clear()
+        state["last_rx_poll_t"] = now
+        for key in list(pending):
+            c = pending[key]
+            if c["next"] > now:
+                continue
+            out.append(c["cmd"])
+            c["tries"] += 1
+            c["next"] = now + RETRY_S
+            if c["tries"] >= c["max"]:
+                if c["expect"]:                       # tried the maximum times and never confirmed
+                    state["cmd_failed"] += 1
+                    state["last_failed"] = c["desc"]
+                del pending[key]
     return jsonify(cmds=out)
 
 
@@ -176,10 +203,16 @@ def post_command():
         cmd = {"ad": int(body["autodeploy"])}
     elif "buzzer" in body and body["buzzer"] in (0, 1, True, False):
         cmd = {"bz": int(body["buzzer"])}
-    elif "apogee" in body:
+    elif body.get("sdclear"):
+        with lock:
+            last = history[-1].get("sd_clears") if history else None
+        if last == -1:
+            return jsonify(error="the CanSat reports no SD card"), 409
+        cmd = {"sdc": 1}
+    elif "release" in body or "apogee" in body:
         try:
-            v = float(body["apogee"])
-            if 0 <= v <= 10000:
+            v = float(body.get("release", body.get("apogee")))
+            if v == 0 or 4 <= v <= 10000:           # barometer noise is about +-1 m, so below 4 m is not usable
                 cmd = {"tg": round(v)}
         except (TypeError, ValueError):
             pass
@@ -190,8 +223,16 @@ def post_command():
             pass
     if cmd is None:
         return jsonify(error="invalid command"), 400
+    key = next(iter(cmd))
+    field = ACK_FIELD.get(key)
+    expect = (field, 90 if key == "dep" else cmd[key]) if field else None
+    if key == "sdc":                                   # confirmed when the CanSat's clear counter goes up
+        with lock:
+            last = history[-1].get("sd_clears") if history else None
+        expect = ("sd_clears", last + 1, "ge") if last is not None else None
     with lock:
-        commands.append(json.dumps(cmd, separators=(",", ":")))
+        pending[key] = {"cmd": json.dumps(cmd, separators=(",", ":")), "expect": expect, "tries": 0,
+                        "max": 8 if expect else 2, "next": 0, "desc": json.dumps(cmd, separators=(",", ":"))}
     return jsonify(ok=True, queued=cmd)
 
 

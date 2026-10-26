@@ -1,6 +1,6 @@
 # Reference web project (cloned for design reference only)
 refweb/
-
+tx_telemetry_test/
 # Dashboard runtime data
 dashboard/logs/
 

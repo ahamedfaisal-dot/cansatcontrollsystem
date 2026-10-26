@@ -2,6 +2,8 @@
 
 ESP32 CanSat transmitter + Glyph C6 ground receiver, linked by E220 LoRa, with a Flask web dashboard.
 
+**Mission:** a drone carries the CanSat up (about 1 km) and releases it. While the CanSat falls, a servo opens the parachute at a **release altitude** that you type into the web dashboard. The dashboard shows live telemetry and lets you send commands to the CanSat.
+
 ```
 CanSat (ESP32 TX)  --LoRa JSON-->  Ground receiver (Glyph C6)  --WiFi HTTP-->  Flask dashboard (browser)
         ^                                    |                                        |
@@ -10,9 +12,9 @@ CanSat (ESP32 TX)  --LoRa JSON-->  Ground receiver (Glyph C6)  --WiFi HTTP-->  F
 
 | Folder | Board | Purpose |
 |---|---|---|
-| `tx_esp32/` | ESP32 DevKit (30-pin, USB-C) | CanSat flight computer: sensors, GPS, SD log, calibration, apogee servo, buzzer, relay, LoRa TX |
+| `tx_esp32/` | ESP32 DevKit (30-pin, USB-C) | CanSat flight computer: sensors, GPS, SD log, calibration, drone-drop detection, parachute servo, buzzer, relay, LoRa TX |
 | `rx_glyph_c6/` | Glyph C6 | Ground receiver: LoRa RX, WiFi, posts packets to the dashboard, forwards commands to the CanSat |
-| `tx_telemetry_test/` | ESP32 DevKit | Sensors only, prints to the Serial Monitor (no LoRa). For checking wiring and sensors |
+| `tx_telemetry_test/` | ESP32 DevKit | Sensors only, prints to the Serial Monitor (no LoRa, no flight logic). For checking wiring and sensors |
 | `dashboard/` | PC | Flask backend + offline web dashboard |
 | `refweb/` | - | Reference web project (design only, ignored by git) |
 
@@ -24,18 +26,19 @@ LoRa settings (both E220): 868.125 MHz, channel 18, 2.4 kbps, UART 9600 8N1, tra
 3. [TX wiring](#tx-wiring-esp32-devkit) / [RX wiring](#rx-wiring-glyph-c6)
 4. [Packet format and commands](#packet-format-and-commands)
 5. [Calibration (BMP180 altitude, accelerometer, others)](#calibration)
-6. [Flight control (apogee, servo, landing, buzzer)](#flight-control)
-7. [Web dashboard](#web-dashboard)
-8. [Receiver firmware](#receiver-firmware)
-9. [Troubleshooting](#troubleshooting)
+6. [Flight control (drone drop, parachute release, landing, buzzer)](#flight-control)
+7. [Pre-flight checklist](#pre-flight-checklist)
+8. [Web dashboard](#web-dashboard)
+9. [Receiver firmware](#receiver-firmware)
+10. [Troubleshooting](#troubleshooting)
 
 ---
 
 ## Quick start
 
-1. **Wire the TX** as in [TX wiring](#tx-wiring-esp32-devkit). Check sensors first with `tx_telemetry_test/` (Serial Monitor, 115200).
-2. **Upload `tx_esp32/tx_esp32.ino`** to the ESP32 (board: ESP32 Dev Module).
-3. **Wire the RX** and set `WIFI_SSID`, `WIFI_PASS`, `SERVER` in `rx_glyph_c6/rx_glyph_c6.ino`, then upload it (board: ESP32C6 Dev Module, USB CDC On Boot: Enabled).
+1. **Wire the TX** as in [TX wiring](#tx-wiring-esp32-devkit). Check the sensors first with `tx_telemetry_test/` (Serial Monitor, 115200).
+2. **Upload `tx_esp32/tx_esp32.ino`** to the ESP32 (board: ESP32 Dev Module). In the Serial Monitor the boot text must show `firmware: drone-drop v3` (if it does not, an older build is running).
+3. **Wire the RX**, set `WIFI_SSID`, `WIFI_PASS`, `SERVER` in `rx_glyph_c6/rx_glyph_c6.ino`, then upload it (board: ESP32C6 Dev Module, USB CDC On Boot: Enabled).
 4. **Start the dashboard** on the PC:
    ```
    cd dashboard
@@ -43,7 +46,8 @@ LoRa settings (both E220): 868.125 MHz, channel 18, 2.4 kbps, UART 9600 8N1, tra
    python app.py
    ```
 5. Open `http://localhost:5000`. When the receiver polls the server the header shows the receiver online; when the first LoRa packet arrives it shows CONNECTED.
-6. **On the launch pad**, with the CanSat standing still: press **Calibrate & re-arm**, then enter the **Target apogee** (metres) and press **Set**.
+6. **On the ground (pad)**, with the CanSat standing still: press **Calibrate & re-arm**, then enter the **Parachute release altitude** (metres above the pad) and press **Set**. Wait for the "ACK ... confirmed by CanSat" line in the event log. Optionally press **Delete SD log** to start the flight with an empty log.
+7. The drone carries the CanSat up. The release altitude can still be changed while it is carried.
 
 ---
 
@@ -59,7 +63,7 @@ LoRa settings (both E220): 868.125 MHz, channel 18, 2.4 kbps, UART 9600 8N1, tra
 **Libraries** (Library Manager)
 - DHT sensor library + Adafruit Unified Sensor
 - Adafruit BMP085 Library (works for BMP180)
-- MPU6050 by Electronic Cats (search "MPU6050"; also installs I2Cdev). Do not also install the Adafruit MPU6050 library: both define a class named `MPU6050`
+- **MPU6050 by Electronic Cats** (the sketch uses `#include <MPU6050.h>`; it also installs I2Cdev). The Adafruit MPU6050 library is a different library and is not used here.
 - Adafruit INA219
 - TinyGPSPlus
 - ESP32Servo
@@ -86,7 +90,7 @@ The DevKit's **VIN** pin carries the 5 V from USB (or accepts 5 V from a battery
 | `D23` | 23 | SD MO (MOSI) |
 | `D5` | 5 | SD CS |
 | `D34` | 34 | MQ135 AO (through a divider; input-only ADC1 pin) |
-| `D4` | 4 | DHT11 data (see `DHT_PIN` in the sketch) |
+| `D4` | 4 | DHT11 data (`#define DHT_PIN 4`) |
 | `D13` | 13 | Relay transistor (BC547 base via 1k) |
 | `D27` | 27 | Servo signal |
 | `D33` | 33 | Buzzer (+) |
@@ -142,8 +146,8 @@ load on the relay COM / NO contacts
 ```
 BC547 pinout (flat side facing you, legs down): C - B - E.
 
-### Servo (parachute / payload release)
-Signal `D27`, VCC 5 V (`VIN` or a separate 5 V supply), GND `GND`. Add a 470 uF capacitor across servo 5 V/GND; if the board resets when the servo moves, use a separate 5 V supply with common GND. The servo starts **locked at 0 degrees** and turns to **90 degrees** at apogee. Mount the horn so 0 degrees holds the release and 90 degrees frees it.
+### Servo (parachute release)
+Signal `D27`, VCC 5 V (`VIN` or a separate 5 V supply), GND `GND`. Add a 470 uF capacitor across servo 5 V/GND; if the board resets when the servo moves, use a separate 5 V supply with common GND. The servo starts **locked at 0 degrees** and turns to **90 degrees** to free the parachute. Mount the horn so 0 degrees holds the parachute and 90 degrees frees it.
 
 ### Buzzer (active)
 Long leg -> `D33`, other leg -> `GND`. Use an **active** buzzer (3 to 5 V). A small one is driven directly by the pin; for a louder one use a BC547 like the relay.
@@ -169,11 +173,11 @@ If nothing is received, swap the TXD / RXD wires.
 
 ## Packet format and commands
 
-The TX sends one JSON line every 2 s (`SEND_MS`), about 190 bytes, with short keys to stay inside the E220's 200-byte sub-packet:
+The TX sends one JSON line every 2 s (`SEND_MS`), about 150 to 210 bytes depending on which sensors have data, with short keys to stay inside the E220's 200-byte sub-packet:
 
 ```json
 {"n":12,"bt":25.3,"p":100800,"a":12.3,"dt":26,"h":48,"mq":512,"ax":0.12,"ay":0.03,"az":9.81,
- "la":12.345678,"lo":77.123456,"ga":123,"s":8,"v":4.95,"i":120,"r":0,"sv":0,"st":1,"ad":1,"tg":500}
+ "la":12.345678,"lo":77.123456,"ga":123,"s":8,"v":4.95,"i":120,"r":0,"sv":0,"st":1,"ad":1,"tg":500,"sc":0}
 ```
 
 | Key | Meaning | Key | Meaning |
@@ -185,30 +189,38 @@ The TX sends one JSON line every 2 s (`SEND_MS`), about 190 bytes, with short ke
 | `dt`, `h` | DHT11 temperature C, humidity % | `i` | INA219 current, mA |
 | `mq` | MQ135 raw ADC | `r` | relay state |
 | `ax`, `ay`, `az` | acceleration m/s2, calibrated (gyro is not sent) | `sv` | servo angle, degrees |
-| `st` | flight state 0 pad, 1 ascent, 2 descent, 3 landed | `ad` | auto deploy 1 on / 0 off |
-| `tg` | target apogee, m (0 = off) | | |
+| `st` | flight state 0 pad, 1 carried, 2 falling, 3 parachute, 4 landed, 5 servo open (re-arm needed) | `ad` | auto release 1 on / 0 off |
+| `tg` | parachute release altitude, m above the pad (0 = open right after the drop) | `sc` | SD log clears since boot, -1 = no SD card |
 
 **A value that is not available is left out of the packet** (and is an empty cell in the CSV), never sent as 0: `la`, `lo`, `ga` only while the GPS has a fix younger than 5 s; `ax`, `ay`, `az` only if the MPU6050 answers; `bt`, `p`, `a` only if the BMP180 works; `dt`, `h` only if the DHT11 read succeeds; `v`, `i` only if the INA219 is present.
 
-The same data is appended to `/flight.csv` on the SD card (columns: `seq,ms,bmpT,press,alt,dhtT,dhtH,mq,ax,ay,az,lat,lon,gpsAlt,sats,busV,mA,relay,servo,state,autoDeploy,targetApogee`). If an older `/flight.csv` with a different header is on the card, delete it.
+### SD card log
+The same data is appended to `/flight.csv` on the CanSat's SD card (columns: `seq,ms,bmpT,press,alt,dhtT,dhtH,mq,ax,ay,az,lat,lon,gpsAlt,sats,busV,mA,relay,servo,state,autoDeploy,releaseAlt,sdClears`).
+
+**Deleting the SD log without a card reader:** press *Delete SD log* in *Command & Control* (it asks for confirmation). The CanSat deletes `/flight.csv` (and the old `/cansat.csv` if present) and starts a new file with a fresh header. The event log shows "ACK SD log deleted and recreated" when it is done, and the Status card shows `SD log: logging (cleared 1x)`. It is refused while the CanSat is carried, falling or under the parachute, and the dashboard says "no card" if the CanSat reports no SD card. Do it on the ground before a flight so the log only holds that flight. It does not touch the PC logs in `dashboard/logs/`. If an older `/flight.csv` with a different header is on the card, one press fixes it.
 
 ### Uplink commands (dashboard -> receiver -> CanSat, JSON lines)
 
-| Command | Action |
-|---|---|
-| `{"cal":1}` | Calibrate altitude + accelerometer and re-arm (refused in flight) |
-| `{"tg":500}` | Set the target apogee in metres above the pad, 0 = off (accepted only on the pad or after landing) |
-| `{"dep":1}` | Move the servo to the deploy position now |
-| `{"ad":1}` / `{"ad":0}` | Auto deploy at apogee on / off |
-| `{"sv":90}` | Move the servo to an angle (0 to 180) |
-| `{"r":1}` / `{"r":0}` | Relay on / off |
-| `{"bz":1}` / `{"bz":0}` | Buzzer beacon on / off |
+LoRa is half-duplex: the CanSat's radio cannot hear a command while it is transmitting its own telemetry (about half of the time). So:
+- The **receiver holds each command and sends it right after it receives a telemetry packet**, the moment the CanSat's radio has just finished transmitting and is listening.
+- The **dashboard server re-sends a command every 4 s until the CanSat confirms it** in a telemetry packet, up to 8 tries. Servo angle, relay, auto release, release altitude, deploy and SD clear are confirmed this way. If a command is never confirmed the event log says "Command NOT confirmed". Calibrate and Buzzer cannot be confirmed from telemetry, so they are sent twice.
+
+| Command | Action | Accepted when |
+|---|---|---|
+| `{"cal":1}` | Calibrate altitude + accelerometer, lock the servo, re-arm | pad, landed, servo open (refused while carried / falling / parachute) |
+| `{"tg":500}` | Set the parachute release altitude in metres above the pad, 0 = open right after the drop | pad, carried, landed, servo open (not while falling) |
+| `{"dep":1}` | Move the servo to the deploy position now | always |
+| `{"ad":1}` / `{"ad":0}` | Auto release of the parachute on / off | always |
+| `{"sv":90}` | Move the servo to an angle (0 to 180) | always |
+| `{"r":1}` / `{"r":0}` | Relay on / off | always |
+| `{"bz":1}` / `{"bz":0}` | Buzzer beacon on / off | always |
+| `{"sdc":1}` | Delete the SD log and start a new one | not while carried / falling / parachute |
 
 ---
 
 ## Calibration
 
-Everything below runs automatically at power-on and again when you press **Calibrate & re-arm** on the dashboard. **Do it on the launch pad, CanSat standing still, MPU6050 Z axis vertical.** It is refused while the CanSat is in flight.
+Everything below runs automatically at power-on and again when you press **Calibrate & re-arm** on the dashboard. **Do it on the launch pad, CanSat standing still, MPU6050 Z axis vertical.**
 
 ### How the BMP180 altitude is calibrated
 
@@ -222,17 +234,18 @@ The BMP180 measures air pressure; altitude is worked out from how much the press
    altitude = 44330 * (1 - (P / P_pad) ^ 0.190295)     [metres above the pad]
    ```
    This is the standard barometric formula, but with `P_pad` in place of the sea-level pressure. Near the ground the pressure falls about 12 Pa (0.12 hPa) per metre, so 1 m of height is about 0.12 hPa.
-5. **What is sent.** `a` = this altitude (1 decimal). `p` = the filtered pressure in Pa. The altitude at the pad should read about 0 m; indoors it moves by about +-0.5 to 1 m from air movement and sensor noise.
+5. **What is sent.** `a` = this altitude (1 decimal). `p` = the filtered pressure in Pa. The altitude at the pad should read about 0 m; indoors it moves by about +-0.5 to 1.5 m from air movement and sensor noise (spikes to 3 m were seen on a desk).
 6. **Re-zero.** *Calibrate & re-arm* repeats step 2 and saves the new `P_pad`. Do it just before launch: weather changes the pressure by about 1 hPa per hour (roughly 8 m of drift per hour), so a calibration done an hour earlier is already off.
-7. **Reset protection.** If the board resets in flight, it would otherwise zero itself in mid-air. At boot the TX compares the new pressure with the saved `P_pad`: if they differ by more than 3 hPa (`RESET_KEEP_PA`, about 25 m) it assumes a reset in flight and keeps the saved pad pressure. If you simply move to a site more than about 25 m different in height, press Calibrate & re-arm once.
-8. **Check it.** In the Serial Monitor look for the `Altitude zeroed` line at boot. At rest the altitude should stay within about +-1 m of 0. Lift the CanSat 1 m and the reading should rise by about 1 m; carry it up a flight of stairs (about 3 m per floor) and check.
+7. **Reset protection.** If the board resets in flight, it would otherwise zero itself in mid-air. At boot the TX compares the new pressure with the saved `P_pad`: if they differ by more than 3 hPa (`RESET_KEEP_PA`, about 25 m) it assumes a reset away from the ground and keeps the saved pad pressure. If you simply move to a site more than about 25 m different in height, press Calibrate & re-arm once.
+8. **Check it.** In the Serial Monitor look for the `Altitude zeroed` line at boot. At rest the altitude should stay within about +-1.5 m of 0. Lift the CanSat 1 m and the reading should rise by about 1 m; carry it up a flight of stairs (about 3 m per floor) and check.
 
 Accuracy: a BMP180 resolves about 0.25 m (noise) and is good to roughly 1 m in practice. The temperature offset constant `CAL_BMP_TEMP_OFFSET_C` only changes the reported temperature, not the altitude.
 
 ### Accelerometer (MPU6050)
 With the CanSat still, the sketch averages 100 readings (1 s) and computes offsets so that **X = 0, Y = 0, Z = 1 g (9.81 m/s2)**. The offsets are saved to flash and subtracted from every reading, so pitch, roll and total acceleration on the dashboard start from a correct zero.
 - It is skipped (and the saved offsets are used) if the CanSat is moving (noise above 0.35 m/s2) or the Z axis is not vertical. The Serial Monitor says which.
-- Range is +-8 g (4096 LSB per g), so a ground impact and the launch acceleration are not clipped.
+- Range is +-8 g (4096 LSB per g), so a ground impact is not clipped.
+- Some GY-521 clones report `WHO_AM_I=0x70` (an MPU6500). They work the same for acceleration.
 
 ### Other sensors (fixed corrections)
 At the top of `tx_esp32.ino`. Measure the sensor against a trusted reference and enter `reference - reading`:
@@ -251,29 +264,38 @@ The MQ135 value stays a raw ADC reading (no ppm calibration).
 
 ## Flight control
 
-The TX follows the flight with the calibrated altitude (10 samples per second). The state is sent in every packet (`st`) and shown on the dashboard.
+The TX follows the flight with the calibrated altitude (10 samples per second) and the accelerometer (50 per second). The state is sent in every packet (`st`) and shown on the dashboard.
 
 | State | Meaning | How it is detected |
 |---|---|---|
-| 0 Pre-launch | armed, servo locked at 0 deg | after power-on or Calibrate & re-arm |
-| 1 Ascent | launched | altitude above `LAUNCH_ALT_M` (15 m) |
-| 2 Descent | apogee passed, **servo turns to 90 deg** | (a) the altitude reaches the **target apogee** you entered, or (b) the altitude has stayed more than `APOGEE_DROP_M` (3 m) below its highest point for `APOGEE_CONFIRM` (5) samples (0.5 s). Whichever happens first. |
-| 3 Landed | on the ground, buzzer starts | **Impact:** total acceleration above `IMPACT_G` (3 g), checked every 20 ms. **Or** the altitude has stopped changing (under 1 m per 2 s) for `LAND_STEADY_MS` (2.5 s). Both only count after falling at least 20 m below the apogee (60% of it on low flights), so the apogee itself is never taken for a landing. |
+| 0 Pre-launch | on the ground, armed, servo locked at 0 deg | after power-on or Calibrate & re-arm |
+| 1 Carried | lifted by the drone | altitude above 15 m (`LAUNCH_ALT_M`), or half the release altitude (min 5 m, `CARRY_MIN_ALT_M`) when a small one is set, **continuously for 3 s** (`CARRY_HOLD_MS`) so a barometer spike on a desk never counts |
+| 2 Falling | **released from the drone** | **free fall:** total acceleration below 0.45 g (`FREEFALL_G`) for 250 ms (`FREEFALL_MS`). While it hangs on the drone it always reads about 1 g; falling it reads about 0 g. **Backup** (if the accelerometer is missing): going down faster than 8 m/s (`FALL_SPEED_MPS`) for 1 s **and** at least 20 m below the highest altitude (`FALL_MIN_DROP_M`). |
+| 3 Parachute | **servo at 90 deg** | while Falling: auto release is on, the altitude is at or below the release altitude, **and the CanSat has really lost altitude** since its highest point (10 m, `DEPLOY_MIN_LOSS_M`; 1.5 m minimum on tiny bench drops) |
+| 4 Landed | on the ground, buzzer starts | **Impact:** total acceleration above `IMPACT_G` (3 g), checked every 20 ms. **Or** the altitude has stopped changing (under 1 m per 2 s) for `LAND_STEADY_MS` (2.5 s). Both only count after falling at least 20 m below the drop altitude (60% of it on low drops). |
+| 5 Servo open | **not a flight state:** the board was powered on with the servo still open (saved in flash) while on the ground | after a restart near the saved pad pressure. The dashboard shows "SERVO OPEN - RE-ARM" and no phase is marked done. Press **Calibrate & re-arm** to lock the servo. |
 
-### Target apogee (entered on the web)
-Type the altitude in metres in *Command & Control > Target apogee* and press **Set**.
-- The CanSat saves it in flash and reports it back in every packet (`tg`). The dashboard shows it in the Status card, in the Flight State Machine card, as a dashed line on the altitude chart, and logs "ACK target apogee ... confirmed by CanSat" in the event log when the CanSat confirms.
-- During ascent, the moment the calibrated altitude reaches the target, the state goes to *Descent* and the servo turns to 90 deg. The natural apogee detection stays on as a backup.
-- **Disable** (or 0) turns the target off: only the natural detection is used.
-- It cannot be changed in flight (the CanSat refuses it). The dashboard accepts 0 to 10000 m.
-- A target below 15 m deploys at about 15 m, because the CanSat counts as launched only above `LAUNCH_ALT_M`. Lower that define to test at low altitude.
+The drone's own hover wobble and rotor wash can not release the parachute: the main detector is free fall (the CanSat has to really stop weighing), and the backup needs a 20 m drop on top of the speed.
+
+### Parachute release altitude (entered on the web)
+Type the altitude in metres **above the launch pad** in *Command & Control > Parachute release altitude* and press **Set**. Example: dropped at 1000 m, release altitude 500 m: the servo turns when the CanSat has fallen to 500 m.
+- The CanSat saves it in flash and reports it back in every packet (`tg`). The dashboard shows it in the Status card, in the Flight State Machine card, as a dashed line on the altitude chart, and logs "ACK parachute release altitude ... confirmed by CanSat" in the event log when the CanSat confirms.
+- **0 / Disable:** the parachute opens right after the drop is detected (after the 10 m altitude-loss check). Setting a real release altitude is the safer choice.
+- If the CanSat is released at or below the release altitude, the servo opens right after the altitude-loss check.
+- It can be changed **on the pad, while the drone is carrying the CanSat up (LoRa works in the air), and after landing**, but not once it is falling. The dashboard accepts 0 or 4 to 10000 m (the CanSat raises 1 to 3 m to 4 m).
+- The altitude is measured from the pad where you calibrated. If the landing field is higher or lower than the pad, the CanSat still opens at the altitude above the *pad*, so calibrate on the pad at the same height as the landing area, or add the difference.
 
 ### Safety
-- Auto deploy cannot trigger on the pad: it is armed only after the altitude has risen above 15 m.
-- The deployed state is saved in flash. If the board resets after deployment, the servo stays at 90 deg and does not re-lock. Calibrate & re-arm (on the pad) locks it again.
-- Calibrate & re-arm is refused in flight, so a mistaken click cannot re-lock the servo.
-- *Deploy now* tests the servo on the ground. *Auto deploy Off* disables the servo move but the flight state still follows the flight.
-- A BMP180 reads to about 1 m at best, which is why the apogee drop is 3 m and must hold for half a second.
+- **Nothing can open the parachute on the drone or on the pad:** auto release only works in the *Falling* state, which needs a real free fall (or the backup's 8 m/s and 20 m drop), and it also needs a real altitude loss of 10 m. A false free-fall reading while still hanging on the drone (air pocket, bump) therefore can not open it. In that case the dashboard may briefly show "Released" while the servo stays locked; the real drop later still opens it at the release altitude (tested in simulation).
+- The deployed state is saved in flash. If the board resets or is powered off after the parachute opened, the servo stays at 90 deg and does not re-lock by itself. After a restart **on the ground** the CanSat reports *Servo open* (state 5, not a landing) so you can press **Calibrate & re-arm** to lock the servo again; after a reset **in the air** (pressure far from the saved pad pressure) it keeps tracking the descent.
+- If the board resets while falling and before the parachute opened, the saved pad pressure is kept and the fast-descent backup still detects the fall.
+- *Calibrate & re-arm* is refused while carried, falling or under the parachute, so a mistaken click can not re-lock the servo.
+- *Deploy now* moves the servo whenever you press it (it asks for confirmation). *Auto release Off* disables the automatic servo move; the flight state still follows the flight.
+- The automatic release depends on the altitude sensor (BMP180). If it fails the CanSat can not release by itself (three short beeps at boot warn you); you can still press *Deploy now*.
+- A BMP180 reads to about 1 m at best; the release altitude is accurate to a few metres, not centimetres.
+
+### If the servo opened by itself
+The servo can only open after the state reaches *Falling*, which needs a real free fall. If it moved on your desk, check the Serial Monitor: it prints `CARRIED`, `RELEASED from the drone (...)` and `PARACHUTE` with the reason. Then press **Calibrate & re-arm** to lock it again. The boot line `firmware: drone-drop v3` shows which code is running; older code with "apogee" detection could trigger from barometer wander.
 
 ### Buzzer
 - **Boot self-test:** one long beep = BMP180, MPU6050 and INA219 all found. Three short beeps = at least one is missing (see the Serial Monitor).
@@ -284,9 +306,23 @@ All thresholds are `#define`s at the top of `tx_esp32.ino`; adjust them to your 
 
 ---
 
+## Pre-flight checklist
+
+1. Upload the latest `tx_esp32.ino` and `rx_glyph_c6.ino`; the TX boot text shows `firmware: drone-drop v3`.
+2. **Sensors:** the Serial Monitor shows `BMP180:1 MPU6050:1 INA219:1 SD:1` and one long beep. Altitude reads about 0 m at rest.
+3. **Servo:** press *Deploy now (90 deg)* and check the parachute mechanism is freed. Then *Calibrate & re-arm* and check it locks again.
+4. **Release altitude:** Set it and wait for the "ACK parachute release altitude" line.
+5. **Bench drop:** set a release altitude of 5 to 8 m. Calibrate on the floor, carry the CanSat up more than 5 m and hold it there for 3 s (stairs / balcony; the Serial Monitor must print `CARRIED`), then drop it **onto something soft** (a pillow, a mattress; a free fall of about 0.6 s from 2 m is enough). The Serial Monitor prints `CARRIED`, `RELEASED from the drone ... (free fall)`, `PARACHUTE` and `IMPACT`; the dashboard phases follow. Never drop it on a hard floor. This is the only test of the free-fall detector.
+6. **Link:** test the LoRa link at a few hundred metres, and the GPS fix outdoors with a view of the sky (a first fix takes minutes).
+7. **Power:** run everything from the flight battery. If the board resets when the radio transmits or the servo moves, give those parts their own 5 V supply.
+8. **Final steps on the pad:** *Delete SD log*, *Calibrate & re-arm* (CanSat standing still), set the release altitude, check phase PRE-LAUNCH and auto release On.
+9. Keep *Deploy now* ready on the ground station as a manual backup while it falls (works while the radio link holds), and make sure the mechanical release works without software.
+
+---
+
 ## Web dashboard
 
-Start it with `python app.py` in `dashboard/`, then open `http://localhost:5000` (or `http://<PC-IP>:5000` from a phone on the same WiFi). Set another port with `PORT=5055 python app.py`.
+Start it with `python app.py` in `dashboard/`, then open `http://localhost:5000` (or `http://<PC-IP>:5000` from a phone on the same WiFi). Set another port with `PORT=5055 python app.py`. After changing any dashboard file restart `app.py` and press Ctrl+F5 in the browser.
 
 - **Fully offline.** Chart.js, three.js, the fonts, the logo and the background image are in `dashboard/static/`. The 3D model is generated in code and the GPS track is drawn locally. No internet, no map tiles, no API keys.
 - **Only real data.** The dashboard shows only what the CanSat transmitted. There is no simulator and no placeholder value: anything missing is shown as `-`.
@@ -299,24 +335,26 @@ Start it with `python app.py` in `dashboard/`, then open `http://localhost:5000`
 - **Export CSV** downloads the log of the current server session.
 
 ### Dashboard tab
-- **Left sidebar:** live telemetry (mission time, altitude, vertical speed, acceleration), GPS (latitude, longitude, GPS altitude, satellites), status (servo angle, auto deploy, target apogee, relay), angles (roll, pitch from the accelerometer).
-- **Time vs Altitude:** altitude above the pad, plus the target apogee as a dashed line.
-- **3D Orientation:** the 3D CanSat tilts with the real roll and pitch; drag to rotate, scroll to zoom. It opens its parachute in the descent state and lights an LED when the relay is on. If the browser has no WebGL it shows a simplified 2D view instead.
+- **Left sidebar:** live telemetry (mission time, altitude, vertical speed, acceleration), GPS (latitude, longitude, GPS altitude, satellites), status (servo angle, auto release, parachute release altitude, relay, SD log), angles (roll, pitch from the accelerometer).
+- **Time vs Altitude:** altitude above the pad, plus the parachute release altitude as a dashed line.
+- **3D Orientation:** the 3D CanSat tilts with the real roll and pitch; drag to rotate, scroll to zoom. It shows the parachute open in the Parachute and Landed states and lights an LED when the relay is on. If the browser has no WebGL it shows a simplified 2D view instead.
 - **Charts:** vertical speed, temperature (BMP180 and DHT11), pressure, acceleration (X, Y, Z), air quality (MQ135), battery voltage and current.
-- **Cards:** environment (temperatures, humidity, pressure, air quality), power (voltage, current, power), flight state machine (Pre-launch, Ascent, Apogee -> Descent, Landed) with the apogee and target apogee.
+- **Cards:** environment (temperatures, humidity, pressure, air quality), power (voltage, current, power), flight state machine (Pre-launch, Carried by drone, Released / falling, Parachute open, Landed) with the drop altitude and the parachute release altitude. In the *Servo open* state no step is highlighted and an orange hint says to press Calibrate & re-arm; after a real landing the hint says the same to prepare another flight.
 - **Command & Control · Uplink:**
-  - *Calibrate & re-arm* (asks for confirmation; only on the pad)
-  - *Deploy now (90 deg)* and *Auto deploy* On / Off
-  - *Target apogee* (metres) Set / Disable
+  - *Calibrate & re-arm* (asks for confirmation; only on the ground)
+  - *Deploy now (90 deg)* and *Auto release parachute* On / Off
+  - *Parachute release altitude* (metres) Set / Disable
+  - *SD card log* Delete (wipes the CanSat's SD log, no card reader needed)
   - *Servo angle* slider + Send
   - *Relay* On / Off, *Buzzer* Off / Beacon on
-  A command is queued on the server and sent to the CanSat at the receiver's next poll (about 1 s). When the CanSat's next packet reports the new value (servo angle, relay, auto deploy, target apogee) the event log shows an ACK line.
+
+  A command is queued on the server, handed to the receiver at its next poll, and re-sent every 4 s until a telemetry packet shows the new value (see [Uplink commands](#uplink-commands-dashboard---receiver---cansat-json-lines)). The event log shows an ACK line when the CanSat confirms it, or "Command NOT confirmed" after 8 tries.
 
 ### Live Location tab
 The GPS track in metres relative to the first fix (north up, range rings, scale), with latitude, longitude, GPS altitude, ground speed, distance from start and satellite count. *Clear trail* resets the start point.
 
 ### Data & Events tab
-The last 100 packets (time, number, altitude, temperature, humidity, pressure, ax, ay, az, voltage, current, satellites, position, state, servo) and the mission event log: phase changes, packet gaps, signal acquired / lost, receiver online / offline, commands queued and acknowledged.
+The last 100 packets (time, number, altitude, temperature, humidity, pressure, ax, ay, az, voltage, current, satellites, position, state, servo) and the mission event log: phase changes (carried, released, parachute, landed), packet gaps, signal acquired / lost, receiver online / offline, commands queued and acknowledged.
 
 ### Derived values (computed from real packets only)
 - **Vertical speed** = change in altitude between two consecutive packets, divided by their time gap (not smoothed; not computed across a gap longer than 10 s).
@@ -330,11 +368,11 @@ Every packet is written to `dashboard/logs/telemetry_<start time>.csv` (one file
 | Endpoint | Used by | Purpose |
 |---|---|---|
 | `POST /api/telemetry` | receiver | one compact JSON packet from the CanSat |
-| `GET /api/commands` | receiver | pending commands; also the receiver's heartbeat |
-| `POST /api/command` | dashboard | queue a command: `{"relay":0\|1}`, `{"servo":0-180}`, `{"cal":1}`, `{"deploy":1}`, `{"autodeploy":0\|1}`, `{"apogee":metres}`, `{"buzzer":0\|1}` |
+| `GET /api/commands` | receiver | commands that are due (re-sent every 4 s until confirmed); also the receiver's heartbeat |
+| `POST /api/command` | dashboard | queue a command: `{"relay":0\|1}`, `{"servo":0-180}`, `{"cal":1}`, `{"deploy":1}`, `{"autodeploy":0\|1}`, `{"release":metres}` (0 or 4 to 10000), `{"sdclear":1}`, `{"buzzer":0\|1}` |
 | `GET /api/stream` | dashboard | Server-Sent Events: live telemetry and status |
 | `GET /api/history?n=300` | dashboard | recent packets (up to 3000) |
-| `GET /api/status` | dashboard | link, receiver, packet / loss counters |
+| `GET /api/status` | dashboard | link, receiver, packet / loss counters, pending and failed commands |
 | `GET /api/export` | dashboard | download the current CSV log |
 
 ---
@@ -343,9 +381,10 @@ Every packet is written to `dashboard/logs/telemetry_<start time>.csv` (one file
 
 `rx_glyph_c6/rx_glyph_c6.ino`:
 1. Set `WIFI_SSID`, `WIFI_PASS` and `SERVER` (`http://<PC-IP>:5000`, find the IP with `ipconfig`). The Glyph C6 uses 2.4 GHz WiFi. The PC and the receiver must be on the same network, and that network must let devices talk to each other (campus / office WiFi sometimes blocks it; a phone hotspot works).
-2. The receiver reads LoRa bytes without blocking, so WiFi problems never stop LoRa reception. It validates each line as JSON (must contain `n`), posts it to `/api/telemetry`, and every second asks `/api/commands` for commands to forward over LoRa. If the server is unreachable it skips HTTP for 4 s at a time.
-3. Every 5 s it prints a status line, e.g. `[status] LoRa bytes=2310 good=12 bad=0 | WiFi=192.168.0.50 | dashboard failures=0`.
-4. WiFi name, password and server address are written in the sketch: move them to a separate ignored file before pushing to GitHub.
+2. The receiver reads LoRa bytes without blocking, so WiFi problems never stop LoRa reception. It validates each line as JSON (must contain `n`) and posts it to `/api/telemetry`. If the server is unreachable it skips HTTP for 4 s at a time.
+3. Every second it asks `/api/commands` for due commands and **queues** them; the queue is sent over LoRa right after the next telemetry packet arrives (when the CanSat is listening). If no telemetry arrives for 6 s it tries every 3 s anyway.
+4. Every 5 s it prints a status line, e.g. `[status] LoRa bytes=2310  good=12  bad=0 | WiFi=192.168.0.50 | dashboard failures=0`, and `Uplink -> {...}` whenever it sends a command.
+5. WiFi name, password and server address are written in the sketch: move them to a separate ignored file before pushing to GitHub.
 
 ---
 
@@ -356,16 +395,21 @@ Every packet is written to `dashboard/logs/telemetry_<start time>.csv` (one file
 | Receiver status shows `LoRa bytes=0` | Nothing arrives from the E220: wiring (E220 TXD -> RX GPIO17), M0 and M1 to GND, antenna, power, and that the TX board is running (TX Serial Monitor prints `Sent (...)`). If the TX keeps rebooting, power the E220 separately. |
 | Bytes arrive but `bad` rises | Garbled data: E220 channel / air rate / address differ between the two modules. |
 | `good` rises but `dashboard failures` rises | WiFi or server: PC IP changed (run `ipconfig`, update `SERVER`), Windows Firewall blocks Python, or the WiFi isolates devices. |
-| Dashboard shows nothing / old page | Press Ctrl+F5. After a code change restart `app.py` (the old server keeps the old backend). |
-| Target apogee box missing or Set does nothing | Hard-refresh the page and restart `app.py`; upload the latest `tx_esp32.ino`; the LoRa link must be working (ACK appears in the event log). |
+| Dashboard shows nothing / old page / buttons missing | Press Ctrl+F5. After a code change restart `app.py` (the old server keeps the old backend). |
+| "Command NOT confirmed" in the event log | The command never reached the CanSat or was refused (for example in flight). Check `Uplink -> ...` lines on the receiver, the LoRa link, and that the latest `tx_esp32.ino` is uploaded (the old code does not know newer commands such as SD delete). |
+| Release altitude Set does nothing | Hard-refresh the page, restart `app.py`, upload the latest `tx_esp32.ino`, and check the LoRa link (the ACK line must appear). |
+| Phase shows "SERVO OPEN - RE-ARM" | The servo was open when the CanSat started (saved in flash). Hold it still and press Calibrate & re-arm. |
+| Phase shows LANDED but nothing flew | An old build or a saved state; upload the current code and press Calibrate & re-arm. |
+| Servo opened by itself | See [If the servo opened by itself](#if-the-servo-opened-by-itself). |
+| Servo does not open the parachute | Auto release must be On; the state must have reached Falling (the Serial Monitor prints `RELEASED from the drone`); the altitude must have dropped by 10 m and be at or below the release altitude; the BMP180 must work; the servo needs enough current (separate 5 V supply, 470 uF capacitor). |
 | No `la` / `lo` / `s` in the packet | GPS wiring or power (GPS TX -> `D25`). Run `tx_telemetry_test` and read the `GPS chars` count: 0 = no data from the GPS. A first fix can take minutes and needs a view of the sky. |
-| MPU6050 not found | I2C scan in the Serial Monitor must list 0x68; check VCC `3V3`, SDA `D21`, SCL `D22`; remove the Adafruit MPU6050 library if installed. |
+| MPU6050 not found | The I2C scan in the Serial Monitor must list 0x68; check VCC `3V3`, SDA `D21`, SCL `D22`; make sure the Electronic Cats MPU6050 library is installed. |
 | `Accel calibration skipped` | The CanSat was moving or its Z axis was not vertical; stand it still and press Calibrate & re-arm. |
 | Altitude drifts | Normal slow drift from weather (about 8 m per hour); press Calibrate & re-arm just before launch. |
 | No `dt` / `h` | DHT11 wiring, `DHT_PIN` define, and the pull-up. |
 | `v` is about 0.9 V, `i` about 1 mA | The INA219 is not in series with the battery / supply. |
-| Servo does not deploy at apogee | Auto deploy must be On, the CanSat must have climbed above 15 m, and the servo needs enough current (separate 5 V supply, 470 uF capacitor). |
+| SD log button says no card | The SD module is not detected (wiring, 3V3, card format FAT32); the boot text shows `SD:0`. |
 | 3D model missing | The browser may have WebGL off; a simplified 2D view is shown instead. Turn on hardware acceleration. |
 
 ## Git
-`.gitignore` excludes `refweb/` (reference project), `dashboard/logs/`, Python caches and editor folders.
+`.gitignore` excludes `refweb/` (reference project), `tx_telemetry_test/` (bench sensor test, kept locally), `dashboard/logs/` and Python caches / virtual environments. Do not commit real WiFi passwords.

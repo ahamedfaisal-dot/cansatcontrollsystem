@@ -239,8 +239,9 @@ table.dtbl{width:100%;border-collapse:collapse;font:12px var(--mono)}
           <div class="kv">
             <span class="k">Servo</span><span class="x" id="fServo">-</span>
             <span class="k">Auto deploy</span><span class="x" id="fAuto">-</span>
-            <span class="k">Target apogee</span><span class="x" id="fTarget">-</span>
+            <span class="k">Parachute release</span><span class="x" id="fTarget">-</span>
             <span class="k">Relay</span><span class="x" id="fRelay">-</span>
+            <span class="k">SD log</span><span class="x" id="fSd">-</span>
           </div>
         </section>
         <section class="card red">
@@ -291,12 +292,14 @@ table.dtbl{width:100%;border-collapse:collapse;font:12px var(--mono)}
             <div class="ct blue">Flight State Machine</div>
             <div class="fsm">
               <div class="fsm-step" data-s="0"><i></i>Pre-launch (armed)</div>
-              <div class="fsm-step" data-s="1"><i></i>Ascent</div>
-              <div class="fsm-step" data-s="2"><i></i>Apogee &rarr; Descent (servo 90&deg;)</div>
-              <div class="fsm-step" data-s="3"><i></i>Landed &middot; buzzer</div>
+              <div class="fsm-step" data-s="1"><i></i>Carried by drone</div>
+              <div class="fsm-step" data-s="2"><i></i>Released &middot; falling</div>
+              <div class="fsm-step" data-s="3"><i></i>Parachute open (servo 90&deg;)</div>
+              <div class="fsm-step" data-s="4"><i></i>Landed &middot; buzzer</div>
             </div>
-            <div class="fsm-note" id="fsmApogee">Apogee: -</div>
-            <div class="fsm-note" id="fsmTarget">Target apogee: -</div>
+            <div class="fsm-note" id="fsmApogee">Drop altitude: -</div>
+            <div class="fsm-note" id="fsmHint" style="color:var(--signal);font-weight:600"></div>
+            <div class="fsm-note" id="fsmTarget">Parachute release altitude: -</div>
           </section>
         </div>
 
@@ -314,10 +317,13 @@ table.dtbl{width:100%;border-collapse:collapse;font:12px var(--mono)}
               <p>Zeroes altitude, calibrates the accelerometer and locks the servo. Only on the pad, CanSat standing still.</p></div>
             <div class="cmd"><h4>Parachute servo</h4>
               <div class="row"><button class="btn btn-danger" id="btnDeploy" type="button">Deploy now (90&deg;)</button></div>
-              <div class="row" style="margin-top:10px"><span style="font-size:12px;color:var(--dim)">Auto deploy at apogee</span><button class="btn" id="adOff" type="button">Off</button><button class="btn" id="adOn" type="button">On</button></div></div>
-            <div class="cmd"><h4>Target apogee</h4>
-              <div class="row"><input id="apoN" type="number" min="0" max="10000" step="1" placeholder="metres" style="width:96px"><span style="font-size:12px;color:var(--dim)">m</span><button class="btn btn-signal" id="apoSet" type="button">Set</button><button class="btn" id="apoOff" type="button">Disable</button></div>
-              <p>The servo opens when the CanSat reaches this height above the pad. Set 0 / Disable to use only the natural apogee detection. Only on the pad.</p></div>
+              <div class="row" style="margin-top:10px"><span style="font-size:12px;color:var(--dim)">Auto release parachute</span><button class="btn" id="adOff" type="button">Off</button><button class="btn" id="adOn" type="button">On</button></div></div>
+            <div class="cmd"><h4>Parachute release altitude</h4>
+              <div class="row"><input id="apoN" type="number" min="0" max="10000" step="1" placeholder="min 4" style="width:96px"><span style="font-size:12px;color:var(--dim)">m</span><button class="btn btn-signal" id="apoSet" type="button">Set</button><button class="btn" id="apoOff" type="button">Disable</button></div>
+              <p>After the drone releases the CanSat, the servo opens the parachute when it has fallen to this height above the pad (minimum 4 m). Disable (0) = open right after the release. Can be changed on the pad or while the drone is carrying it up. Re-sent until the CanSat confirms.</p></div>
+            <div class="cmd"><h4>SD card log (on the CanSat)</h4>
+              <div class="row"><button class="btn btn-danger" id="btnSdClear" type="button">Delete SD log</button></div>
+              <p>Deletes the log file stored on the CanSat's SD card and starts a new empty one, so no card reader is needed. Not possible while the CanSat is carried or falling. This does not touch the PC logs in dashboard/logs.</p></div>
             <div class="cmd"><h4>Servo angle</h4>
               <div class="row"><input id="servo" type="range" min="0" max="180" value="90"><input id="servoN" type="number" min="0" max="180" value="90"><button class="btn" id="servoBtn" type="button">Send</button></div></div>
             <div class="cmd"><h4>Relay / Buzzer</h4>
@@ -564,7 +570,7 @@ function applyChartTheme(){
     chart.update('none');
   }
 }
-mk('altChart',  [{label:'Altitude (m)', key:'agl', color:'red'},{label:'Target apogee (m)', key:'target_apogee', color:'orange', dash:true}]);
+mk('altChart',  [{label:'Altitude (m)', key:'agl', color:'red'},{label:'Release altitude (m)', key:'release_alt', color:'orange', dash:true}]);
 mk('vsChart',   [{label:'Vertical speed (m/s)', key:'vs', color:'blue'}]);
 mk('tempChart', [{label:'BMP180', key:'temp_bmp', color:'orange'},{label:'DHT11', key:'temp_dht', color:'blue'}]);
 mk('pressChart',[{label:'Pressure (hPa)', key:'pressure', color:'blue', scale:.01}]);
@@ -578,7 +584,7 @@ function pushCharts(p){
   for (const id in charts){
     const {series, chart} = charts[id];
     chart.data.labels.push(label);
-    series.forEach((s,i)=> chart.data.datasets[i].data.push(p[s.key] === undefined || (s.key === 'target_apogee' && !p[s.key]) ? null : p[s.key]*(s.scale||1)));
+    series.forEach((s,i)=> chart.data.datasets[i].data.push(p[s.key] === undefined || (s.key === 'release_alt' && !p[s.key]) ? null : p[s.key]*(s.scale||1)));
     if (chart.data.labels.length > MAXPTS){ chart.data.labels.shift(); chart.data.datasets.forEach(d=>d.data.shift()); }
   }
 }
@@ -640,7 +646,7 @@ function ev(msg, cls=''){
   const box = $('ev'); box.prepend(d);
   while (box.children.length > 100) box.lastChild.remove();
 }
-const STATES = ['Pre-launch', 'Ascent', 'Descent', 'Landed'];
+const STATES = ['Pre-launch', 'Carried', 'Falling', 'Parachute', 'Landed', 'Servo open'];
 function logRow(p, append=false){
   const n = v => v === undefined || v === null ? '-' : v;
   const tr = document.createElement('tr');
@@ -680,9 +686,10 @@ function applyPacket(p, live=true){
   $('fServo').textContent = p.servo === undefined ? '-' : p.servo + '°';
   $('fAuto').textContent = p.auto_deploy === undefined ? '-' : (p.auto_deploy ? 'ON' : 'OFF');
   $('fRelay').textContent = p.relay === undefined ? '-' : (p.relay ? 'ON' : 'OFF');
-  const tg = p.target_apogee;
+  $('fSd').textContent = p.sd_clears === undefined ? '-' : (p.sd_clears < 0 ? 'no card' : 'logging' + (p.sd_clears ? ' (cleared ' + p.sd_clears + 'x)' : ''));
+  const tg = p.release_alt;
   $('fTarget').textContent = tg === undefined ? '-' : (tg > 0 ? tg + ' m' : 'off');
-  $('fsmTarget').textContent = 'Target apogee: ' + (tg === undefined ? '-' : (tg > 0 ? tg + ' m' : 'off (natural apogee only)'));
+  $('fsmTarget').textContent = 'Parachute release altitude: ' + (tg === undefined ? '-' : (tg > 0 ? tg + ' m' : 'off (opens right after the drop)'));
   const apoIn = $('apoN'); if (tg !== undefined && document.activeElement !== apoIn && apoIn.dataset.touched !== '1') apoIn.value = tg;
   $('adOn').classList.toggle('on', p.auto_deploy === 1); $('adOff').classList.toggle('on', p.auto_deploy === 0);
   $('rOn').classList.toggle('on', p.relay === 1); $('rOff').classList.toggle('on', p.relay === 0);
@@ -693,23 +700,25 @@ function applyPacket(p, live=true){
   $('oriState').textContent = hasAtt ? 'MPU6050' : 'no MPU6050 data';
   $('oPitch').textContent = hasAtt ? f(p.pitch) + '°' : '-'; $('oRoll').textContent = hasAtt ? f(p.roll) + '°' : '-'; $('oG').textContent = hasAtt ? f(g, 2) + ' g' : '-';
   if (p.relay !== undefined) scene3.setRelay(!!p.relay);
-  scene3.setChute(p.state !== undefined ? p.state >= 2 : false);
+  scene3.setChute(p.state === 3 || p.state === 4);
 
   // flight state machine
   document.querySelectorAll('.fsm-step').forEach(el => {
     const s = +el.dataset.s;
     el.classList.toggle('now', p.state === s);
-    el.classList.toggle('done', p.state !== undefined && s < p.state);
+    el.classList.toggle('done', p.state !== undefined && p.state <= 4 && s < p.state);   // state 5 = nothing flew: no step is done
   });
-  $('sumPhase').textContent = p.state === undefined ? '-' : STATES[p.state].toUpperCase();
-  $('fsmApogee').textContent = 'Apogee: ' + (p.state >= 2 ? f(maxAlt) + ' m' : '-');
-  if (live && lastState !== null && p.state !== lastState && p.state !== undefined) ev('Phase: ' + STATES[p.state] + (p.state === 2 ? ' (apogee ' + f(maxAlt) + ' m)' : ''), 'i');
+  $('sumPhase').textContent = p.state === undefined ? '-' : (p.state === 5 ? 'SERVO OPEN - RE-ARM' : STATES[p.state].toUpperCase());
+  $('fsmHint').textContent = p.state === 5 ? 'The CanSat started with its servo still open (saved from an earlier test or flight). Nothing is flying. Hold it still and press Calibrate & re-arm to lock the servo.' : p.state === 4 ? 'Landed. To prepare another flight (locks the servo, stops the buzzer): hold the CanSat still and press Calibrate & re-arm.' : '';
+  $('fsmApogee').textContent = 'Drop altitude: ' + (p.state >= 2 && p.state <= 4 ? f(maxAlt) + ' m' : '-');
+  if (live && lastState !== null && p.state !== lastState && p.state !== undefined) ev('Phase: ' + STATES[p.state] + (p.state === 2 ? ' (released at ' + f(maxAlt) + ' m)' : p.state === 3 ? ' (opened at ' + f(p.agl) + ' m)' : ''), 'i');
   if (p.state !== undefined) lastState = p.state;
 
   // command acknowledgements from the CanSat's own reports
   if (pending.sv !== undefined && p.servo === pending.sv){ ev('ACK servo ' + p.servo + '° confirmed by CanSat', 'o'); delete pending.sv; }
   if (pending.r !== undefined && p.relay === pending.r){ ev('ACK relay ' + (p.relay ? 'ON' : 'OFF') + ' confirmed by CanSat', 'o'); delete pending.r; }
-  if (pending.tg !== undefined && p.target_apogee === pending.tg){ ev('ACK target apogee ' + (p.target_apogee > 0 ? p.target_apogee + ' m' : 'off') + ' confirmed by CanSat', 'o'); delete pending.tg; $('apoN').dataset.touched = ''; }
+  if (pending.sdc !== undefined && p.sd_clears !== undefined && p.sd_clears >= pending.sdc){ ev('ACK SD log deleted and recreated on the CanSat', 'o'); delete pending.sdc; }
+  if (pending.tg !== undefined && p.release_alt === pending.tg){ ev('ACK parachute release altitude ' + (p.release_alt > 0 ? p.release_alt + ' m' : 'off') + ' confirmed by CanSat', 'o'); delete pending.tg; $('apoN').dataset.touched = ''; }
   if (pending.ad !== undefined && p.auto_deploy === pending.ad){ ev('ACK auto deploy ' + (p.auto_deploy ? 'ON' : 'OFF') + ' confirmed by CanSat', 'o'); delete pending.ad; }
 
   $('sumMaxAlt').textContent = maxAlt === null ? '-' : f(maxAlt) + ' m';
@@ -718,7 +727,7 @@ function applyPacket(p, live=true){
   updateGps(p);
 }
 
-let prevLink = null, prevRx = null;
+let prevLink = null, prevRx = null, prevFailed = null;
 function applyStatus(s){
   const online = s.rx_online, ok = s.link_ok;
   $('dotInd').className = 'dot ' + (ok ? 'ok' : (s.packets ? 'bad' : 'wr'));
@@ -733,13 +742,15 @@ function applyStatus(s){
   if (prevLink !== null && prevLink !== ok) ev(ok ? 'Signal acquired' : 'Loss of signal', ok ? 'o' : 'e');
   if (prevRx !== null && prevRx !== online) ev(online ? 'Ground receiver online' : 'Ground receiver offline', online ? 'o' : 'e');
   prevLink = ok; prevRx = online;
+  if (prevFailed !== null && s.cmd_failed > prevFailed) ev('Command NOT confirmed by the CanSat after 8 tries: ' + s.last_failed + ' (uplink lost or refused: in flight?)', 'e');
+  prevFailed = s.cmd_failed;
 }
 
 /* ---------------- commands ---------------- */
 async function send(body, label, track){
   try{
     const r = await fetch('/api/command', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
-    if (r.ok){ Object.assign(pending, track || {}); $('cmdMsg').textContent = 'Queued: ' + label + ' (uplinks on the receiver\'s next poll, about 1 s)'; ev('CMD queued: ' + label, 'i'); }
+    if (r.ok){ Object.assign(pending, track || {}); $('cmdMsg').textContent = 'Queued: ' + label + '. It is re-sent every 4 s until the CanSat confirms it (the confirmation appears in the event log).'; ev('CMD queued: ' + label, 'i'); }
     else $('cmdMsg').textContent = 'Command rejected by the server';
   }catch(e){ $('cmdMsg').textContent = 'Cannot reach the server'; }
 }
@@ -751,10 +762,15 @@ $('btnDeploy').onclick = () => { if (confirm('Move the servo to the deploy posit
 $('apoN').oninput = () => { $('apoN').dataset.touched = '1'; };
 $('apoSet').onclick = () => {
   const v = parseFloat($('apoN').value);
-  if (!(v >= 0 && v <= 10000)) { $('cmdMsg').textContent = 'Enter an apogee between 0 and 10000 m'; return; }
-  send({apogee:v}, 'Target apogee ' + Math.round(v) + ' m', {tg:Math.round(v)});
+  if (!(v === 0 || (v >= 4 && v <= 10000))) { $('cmdMsg').textContent = 'Enter 0 (off) or a release altitude from 4 to 10000 m'; return; }
+  send({release:v}, 'Parachute release altitude ' + Math.round(v) + ' m', {tg:Math.round(v)});
 };
-$('apoOff').onclick = () => { $('apoN').value = 0; send({apogee:0}, 'Target apogee off', {tg:0}); };
+$('apoOff').onclick = () => { $('apoN').value = 0; send({release:0}, 'Parachute release altitude off', {tg:0}); };
+$('btnSdClear').onclick = () => {
+  if (lastPkt && lastPkt.sd_clears === -1) { $('cmdMsg').textContent = 'The CanSat reports no SD card.'; return; }
+  if (!confirm('Delete the log file on the CanSat\'s SD card and start a new one? The old flight data on the card is lost.')) return;
+  send({sdclear:1}, 'Delete SD log', {sdc:(lastPkt && lastPkt.sd_clears !== undefined ? lastPkt.sd_clears : 0) + 1});
+};
 $('adOn').onclick  = () => send({autodeploy:1}, 'Auto deploy ON', {ad:1});
 $('adOff').onclick = () => send({autodeploy:0}, 'Auto deploy OFF', {ad:0});
 $('servo').oninput  = e => $('servoN').value = e.target.value;

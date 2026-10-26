@@ -4,10 +4,10 @@
 #include <ArduinoJson.h>
 
 // ---------------- CONFIGURE THESE ----------------
-const char *WIFI_SSID = "OPPO F29 5G j6vn";
-const char *WIFI_PASS = "12345678";
+const char *WIFI_SSID = "Don't smuggle_2G";
+const char *WIFI_PASS = "azam1502";
 // IP of the PC running dashboard/app.py (same WiFi). Find it with `ipconfig`.
-const char *SERVER = "http://10.174.166.198                                                                                                                                                                                                   :5000";
+const char *SERVER = "http://192.168.0.202                                                                                                                                                                                                   :5000";
 // -------------------------------------------------
 
 // E220 TXD -> board RX pin (GPIO17), E220 RXD -> board TX pin (GPIO16)
@@ -21,6 +21,30 @@ HardwareSerial E220(1);   // UART1 remapped to GPIO16/17 (USB-CDC Serial stays o
 unsigned long lastPoll = 0, lastStatus = 0, lastWifiTry = 0, lastByteMs = 0, httpBackoffUntil = 0;
 unsigned long rxBytes = 0, rxCount = 0, badCount = 0, postFail = 0;
 String line;
+
+// Commands wait here and are sent right after a telemetry packet arrives: at that moment the CanSat's radio has
+// just finished transmitting and is listening. (A command sent while the CanSat is transmitting is lost.)
+String cmdQueue[8];
+int cmdCount = 0;
+unsigned long lastTelemetryMs = 0, lastCmdTry = 0;
+
+void queueCommand(const String &c)
+{
+  for (int i = 0; i < cmdCount; i++) if (cmdQueue[i] == c) return;   // the server re-sends until confirmed: no duplicates
+  if (cmdCount < 8) cmdQueue[cmdCount++] = c;
+}
+
+void flushCommands()
+{
+  for (int i = 0; i < cmdCount; i++)
+  {
+    E220.println(cmdQueue[i]);
+    Serial.printf("Uplink -> %s\n", cmdQueue[i].c_str());
+    delay(400);                                       // let the radio send it before the next one
+  }
+  cmdCount = 0;
+  lastCmdTry = millis();
+}
 
 // Never block LoRa reception on WiFi: retry in the background every 10 s.
 void wifiMaintain()
@@ -69,8 +93,7 @@ void pollCommands()
       {
         const char *s = c.as<const char *>();
         if (!s) continue;
-        E220.println(s);
-        Serial.printf("Uplink -> %s\n", s);
+        queueCommand(String(s));
       }
     }
   }
@@ -93,10 +116,13 @@ void handleLine(String msg)
   }
 
   rxCount++;
+  lastTelemetryMs = millis();
   bool ok = postJson("/api/telemetry", msg);
   if (!ok) postFail++;
   Serial.printf("LoRa packet #%lu seq=%d (%d bytes) -> dashboard %s\n",
                 rxCount, d["n"].as<int>(), (int)msg.length(), ok ? "OK" : "not sent");
+
+  if (cmdCount > 0) { delay(150); flushCommands(); }   // the CanSat just finished transmitting: send now
 }
 
 void setup()
@@ -152,6 +178,9 @@ void loop()
     lastPoll = millis();
     pollCommands();
   }
+
+  // no telemetry for a while (link down): try the queued commands anyway every 3 s
+  if (cmdCount > 0 && millis() - lastTelemetryMs > 6000 && millis() - lastCmdTry > 3000) flushCommands();
 
   // status line every 5 s: shows where the chain stops
   if (millis() - lastStatus >= 5000)
