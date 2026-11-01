@@ -1,3 +1,14 @@
+// =====================================================================================================
+//  CanSat flight computer (ESP32 DevKit) - Team Vikram
+//
+//  MISSION: a drone carries the CanSat (primary parachute packed on it) up to about 1000 m and drops it.
+//  After falling 200 m, at 800 m above the ground, the servo turns from 0 deg to 90 deg and the parachute is
+//  ejected. All sensor data is sent to the ground receiver over LoRa every 2 s and logged to the SD card.
+//
+//  Servo: 0 deg = locked (start), 90 deg = parachute released.
+//  The parachute can NOT be ejected on the way up: automatic release needs a real free fall and a real fall
+//  in altitude; manual release is refused while the CanSat is still climbing (see manualMoveAllowed()).
+// =====================================================================================================
 #include <Arduino.h>
 #include <Wire.h>
 #include <SPI.h>
@@ -11,6 +22,8 @@
 #include <ArduinoJson.h>
 #include <Preferences.h>
 
+#define FW_NAME "drone-drop v4"
+
 // ---------------- Pins (ESP32 DevKit, 30-pin) ----------------
 #define LORA_RX    16   // E220 TXD -> RX2 (GPIO16)
 #define LORA_TX    17   // E220 RXD -> TX2 (GPIO17)
@@ -22,39 +35,60 @@
 #define SD_MISO    19
 #define SD_MOSI    23
 #define SD_CS       5
-#define MQ_PIN     34   // VN/ D34, ADC1 input-only (via voltage divider!)
-#define DHT_PIN    4   // D14
-#define RELAY_PIN  13   // D13 -> 1k -> BC547 base
+#define MQ_PIN     34   // D34, ADC1 input-only (via voltage divider!)
+#define DHT_PIN     4   // D4
 #define SERVO_PIN  27   // D27
 #define BUZZER_PIN 33   // D33 -> active buzzer (+), buzzer (-) -> GND
 
 #define SEND_MS      2000
 
-// SD card log (no card reader needed: it is cleared from the dashboard with the {"sdc":1} command)
-#define SD_LOG    "/flight.csv"
-#define SD_OLDLOG "/cansat.csv"     // log file of older versions, removed together with the current one
-#define SD_HEADER "seq,ms,bmpT,press,alt,dhtT,dhtH,mq,ax,ay,az,lat,lon,gpsAlt,sats,busV,mA,relay,servo,state,autoDeploy,releaseAlt,sdClears"
+// ---------------- Competition telemetry file (IN-SPACe CanSat India 2026) ----------------
+// The CSV on the SD card follows the competition table and is named  Flight_<TEAM_ID>.csv
+#define TEAM_ID   "CAN7USAT_048"     // our team ID (the dashboard has the same setting): it names the file and fills the TEAM ID column
+#define SD_LOG    "/Flight_" TEAM_ID ".csv"
+#define SD_SHORT  "/flight.csv"                     // used instead if the card refuses the long file name
+#define SD_OLDLOG "/cansat.csv"                     // file of very old versions, removed together with the current one
+// Required parameters 1-16 first (ACCELEROMETER DATA = ACCEL X, Y, Z m/s2 + ROLL, PITCH deg), then our additional fields.
+#define SD_HEADER "TEAM ID,TIME STAMPING,PACKET COUNT,ALTITUDE,PRESSURE,TEMP,VOLTAGE,GNSS TIME,GNSS LATITUDE,GNSS LONGITUDE,GNSS ALTITUDE,GNSS SATS,ACCEL X,ACCEL Y,ACCEL Z,ROLL,PITCH,GYRO SPIN RATE,FLIGHT SOFTWARE STATE,OPTIONAL DATA,TEMP DHT11,CURRENT MA,VERTICAL SPEED,MAX ALTITUDE,SERVO ANGLE,AUTO RELEASE,RELEASE ALTITUDE"
 
-// ---------------- Flight control: drone drop ----------------
-// Mission: a drone carries the CanSat up (about 1 km) and releases it. While the CanSat falls, the servo opens the
-// parachute at the "release altitude" entered on the dashboard (metres above the launch pad).
-//   Pre-launch -> Carried (lifted by the drone) -> Falling (released) -> Parachute (servo at 90 deg) -> Landed
-#define SERVO_LOCK_ANGLE     0      // servo position while the parachute is held
-#define SERVO_DEPLOY_ANGLE   90     // servo position that frees the parachute
-#define LAUNCH_ALT_M         15.0f  // above this height the CanSat counts as "carried by the drone"
-#define DEPLOY_MIN_LOSS_M    10.0f  // the parachute only opens after the CanSat has really lost this much altitude since its highest point (1.5 m minimum on tiny bench drops)
-#define CARRY_HOLD_MS        3000   // the altitude must stay above the carry altitude this long (a barometer spike is not a lift)
-#define CARRY_MIN_ALT_M      5.0f   // lowest "carried" altitude, even for a small release altitude (barometer wander on a desk reaches 3 m)
-#define FW_NAME              "drone-drop v3"
-#define MIN_RELEASE_ALT_M    4.0f   // smallest release altitude accepted (the barometer wanders about +-1.5 m on its own)
-#define FREEFALL_G           0.45f  // released from the drone = total acceleration below this ...
-#define FREEFALL_MS          250    // ... for this long (free fall reads about 0 g; hanging on the drone it is always about 1 g)
-#define FALL_SPEED_MPS       8.0f   // backup detector: going down faster than this ...
-#define FALL_SPEED_HOLD      10     // ... for this many altitude samples in a row (1 s). A drone never descends this fast.
-#define FALL_MIN_DROP_M      20.0f  // ... and the CanSat is at least this far below the highest altitude reached (rotor wash / hover wobble can not do that)
-#define IMPACT_G             3.0f   // ground impact = total acceleration above this while falling (sensor range is +-8 g)
-#define LAND_STEADY_MS       2500   // or: altitude not changing (less than 1 m per 2 s) for this long while falling
-#define LAND_MIN_DESCENT_M   20.0f  // landing only counts after falling this far below the drop altitude (60% of it on low drops)
+// ---------------- Mission / flight control ----------------
+//   Pre-launch -> Carried (lifted by the drone) -> Falling (released) -> Parachute (servo 90 deg) -> Landed
+#define DEFAULT_RELEASE_ALT_M 800.0f // parachute release altitude, metres above the pad (drop at 1000 m - 200 m). Changeable from the dashboard.
+#define SERVO_LOCK_ANGLE     0       // servo position while the parachute is held
+#define SERVO_DEPLOY_ANGLE   90      // servo position that ejects the parachute
+#define LAUNCH_ALT_M         15.0f   // above this height the CanSat counts as "carried by the drone"
+#define GROUND_DEADBAND_M    1.5f    // on the ground (Pre-launch) altitude within +-this is reported as exactly 0 (the barometer wanders about +-1 m)
+#define GROUND_VS_DEADBAND   1.5f    // ... and vertical speed within +-this is reported as 0
+#define GROUND_TRACK_ALPHA   0.002f  // on the ground the pad pressure slowly follows the weather: time constant about 50 s (10 samples/s)
+#define GROUND_TRACK_RANGE_M 3.0f    // ... but only while the altitude is within +-3 m of the pad, so it can never "re-zero" in the air
+#define CARRY_HOLD_MS        3000    // ... continuously for this long (a barometer spike is not a lift)
+#define CARRY_MIN_ALT_M      5.0f    // lowest "carried" altitude, even for a small release altitude (barometer wander on a desk reaches 3 m)
+#define MIN_RELEASE_ALT_M    4.0f    // smallest release altitude accepted (the barometer wanders about +-1.5 m on its own)
+#define FREEFALL_G           0.45f   // released from the drone = total acceleration below this ...
+#define FREEFALL_MS          250     // ... for this long (free fall reads about 0 g; hanging on the drone it is always about 1 g)
+#define FALL_SPEED_MPS       8.0f    // backup detector: going down faster than this ...
+#define FALL_SPEED_HOLD_MS   1000    // ... for this long ...
+#define FALL_MIN_DROP_M      20.0f   // ... and at least this far below the highest altitude (rotor wash / hover wobble can not do that)
+#define MIN_DESCENT_MPS      2.0f    // the parachute may only open while the CanSat is really going DOWN faster than this (never while climbing)
+#define DEPLOY_LEAD_S        0.4f    // open this many seconds early: barometer filter lag + servo travel (at 40 m/s that is about 16 m)
+#define DEPLOY_MIN_LOSS_M    10.0f   // ... and only after really losing this much altitude since the highest point (1.5 m minimum on tiny bench drops)
+#define FALSE_RELEASE_UP_MPS 2.0f    // a "release" followed by climbing at this speed ...
+#define FALSE_RELEASE_UP_MS  2000    // ... for this long was false: back to Carried
+#define IMPACT_G             3.0f    // ground impact = total acceleration above this while falling (sensor range is +-8 g) ...
+#define IMPACT_IGNORE_MS     2000    // ... but not within this long after the parachute opened (the opening shock is a big jolt too)
+#define IMPACT_SETTLE_MS     1300    // ... and the CanSat must then be standing still (altitude steady) after this long
+#define IMPACT_GIVEUP_MS     4000    // a jolt that is not followed by standing still (gust, shock) is forgotten after this long
+#define LAND_STEADY_MS       2500    // or: altitude not changing (less than 1 m per 2 s) for this long while falling
+#define LAND_MIN_DESCENT_M   20.0f   // landing only counts after falling this far below the drop altitude (60% of it on low drops)
+#define MANUAL_OK_DOWN_MPS   3.0f    // manual deploy / servo moves are refused while Carried unless the CanSat is going down this fast
+
+// ---------------- MPU6050 mounting ----------------
+// Which sensor axis points UP when the CanSat stands in its flight position. The readings are remapped so that the
+// CanSat's own axes are X, Y and Z with Z pointing up (right-handed). Check it with the CanSat standing upright:
+// calibrated az must read about +9.8 and ax, ay about 0 (dashboard: roll and pitch near 0, 3D model upright).
+//   0 = sensor +Z up (board lying flat)      1 = sensor -Y up (gravity reads -1 g on Y)     2 = sensor +Y up
+//   3 = sensor +X up                         4 = sensor -X up                               5 = sensor -Z up (upside down)
+#define MPU_MOUNT 1
 
 // ---------------- Sensor calibration constants ----------------
 // Altitude and the accelerometer are calibrated automatically (see calibrateAll()).
@@ -77,9 +111,9 @@ Servo servo;
 Preferences prefs;
 
 bool okBmp = false, okMpu = false, okIna = false, okSd = false;
-int relayState = 0;
 int servoAngle = SERVO_LOCK_ANGLE;
-unsigned long seq = 0, lastSend = 0;
+unsigned long seq = 1, lastSend = 0;     // PACKET COUNT: the first packet is number 1
+String sdPath = SD_LOG;                // file actually used on the SD card (SD_LOG, or SD_SHORT as a fallback)
 String cmdBuf;
 int sdClears = 0;                  // how many times the SD log was cleared since boot (reported to the dashboard as confirmation)
 
@@ -89,31 +123,36 @@ int sdClears = 0;                  // how many times the SD log was cleared sinc
 enum FlightState { ST_PAD = 0, ST_CARRIED = 1, ST_FALLING = 2, ST_PARACHUTE = 3, ST_LANDED = 4, ST_SERVO_OPEN = 5 };
 int flightState = ST_PAD;
 bool autoDeploy = true;            // servo opens the parachute by itself
-float releaseAlt = 0;              // parachute release altitude, metres above the pad, set from the dashboard; 0 = open right after the drop
+float releaseAlt = DEFAULT_RELEASE_ALT_M;   // metres above the pad; 0 = open right after the drop
 bool deployed = false;
-float maxAlt = 0;
-unsigned long carrySince = 0;       // when the altitude first went above the carry altitude (0 = not above)
+float maxAlt = 0;                  // highest altitude reached = the drop altitude (sent in every packet)
+unsigned long carrySince = 0;      // when the altitude first went above the carry altitude (0 = not above)
 bool bootDeployed = false;         // the servo was already open when the board started (saved in flash)
 bool resetInAir = false;           // set at boot when the saved pad pressure was kept (the board was reset away from the ground)
 unsigned long freeFallSince = 0;   // when the free-fall condition started (0 = not in free fall)
-int fastCount = 0;                 // consecutive altitude samples going down faster than FALL_SPEED_MPS
-float altHist[10];                 // last second of altitude samples
+unsigned long fastSince = 0;       // when the fast-descent condition started
+unsigned long upSince = 0;         // when a (possibly false) "falling" state started climbing
+#define HIST_N 10
+float altHist[HIST_N];             // last second of altitude samples ...
+unsigned long histT[HIST_N];       // ... and when each was taken
 int histIdx = 0, histN = 0;
-unsigned long stillSince = 0, landRefMs = 0;
+float downSpeed = 0;               // metres per second going DOWN (negative = climbing), from the last second of samples
+bool speedOk = false;
+unsigned long stillSince = 0, landRefMs = 0, impactAt = 0, deployMs = 0;
 float landRef = 0;
 bool manualBeacon = false, beaconMuted = false;
 
 // ---------------- Barometric altitude (calibrated, relative to the launch pad) ----------------
 // Altitude = height above the pressure measured at the pad (basePa), NOT above sea level, so weather and site
-// altitude do not matter. basePa is averaged at boot, re-zeroed by {"cal":1} (dashboard "Zero altitude"), and saved
-// to flash so a reset in flight does not lose the pad reference.
+// altitude do not matter. basePa is averaged at boot, re-zeroed by {"cal":1} (dashboard "Calibrate & re-arm"), and
+// saved to flash so a reset in flight does not lose the pad reference.
 #define BARO_SAMPLE_MS   100     // sample rate for the filter
 #define BARO_MEDIAN_N    5       // median of the last N samples rejects spikes
 #define RESET_KEEP_PA    300.0f  // boot pressure differs from saved by >3 hPa (~25 m) -> assume reset in flight
 
 float basePa = 101325.0f;
 float pBuf[BARO_MEDIAN_N];
-int pIdx = 0, pCount = 0;
+int pIdx = 0, pCount = 0, baroFail = 0;
 float pFilt = 0;
 unsigned long lastBaroMs = 0;
 
@@ -165,10 +204,22 @@ void moveServo(int a)
 
 void deployServo(const char *why)
 {
-  moveServo(SERVO_DEPLOY_ANGLE);
-  deployed = true;
-  prefs.putBool("dep", true);                       // remembered in flash: a reset in flight must not re-lock the servo
+  moveServo(SERVO_DEPLOY_ANGLE);                    // first the servo ...
+  deployed = true; deployMs = millis();
+  prefs.putBool("dep", true);                       // ... then remember it in flash: a reset in flight must not re-lock the servo
   Serial.printf("SERVO DEPLOY -> %d deg (%s), drop altitude %.1f m\n", SERVO_DEPLOY_ANGLE, why, maxAlt);
+}
+
+// Manual deploy / servo moves from the dashboard: refused while the CanSat is Carried (on its way up with the drone)
+// unless it is really falling, so a wrong click can never eject the parachute during the climb.
+bool manualMoveAllowed()
+{
+  // "lifted" = Carried, or still Pre-launch but already above 5 m (the first seconds of the climb, before Carried is declared)
+  bool lifted = (flightState == ST_CARRIED) || (flightState == ST_PAD && pCount > 0 && baroAltitude() > CARRY_MIN_ALT_M);
+  if (!lifted) return true;
+  if (speedOk && downSpeed > MANUAL_OK_DOWN_MPS) return true;
+  Serial.println("Manual servo command refused: the CanSat is being carried (not falling)");
+  return false;
 }
 
 // how far below the drop altitude the CanSat must be before a landing can be declared
@@ -202,32 +253,42 @@ void checkFreeFall(float mag)
 
 void startFalling(const char *how, float alt)
 {
-  flightState = ST_FALLING;
+  flightState = ST_FALLING; upSince = 0;
   Serial.printf("RELEASED from the drone at %.1f m (%s)\n", alt, how);
 }
 
 // Runs on every new filtered altitude sample (10 per second)
 void updateFlight(float alt)
 {
+  unsigned long now = millis();
   if (alt > maxAlt) maxAlt = alt;
 
-  // speed going down over the last second, from the altitude history
-  altHist[histIdx] = alt;
-  histIdx = (histIdx + 1) % 10;
-  if (histN < 10) histN++;
-  float downSpeed = (histN >= 10) ? (altHist[histIdx] - alt) / 0.9f : 0;   // histIdx now points at the oldest sample
-  if (downSpeed > FALL_SPEED_MPS) fastCount++; else fastCount = 0;
+  // vertical speed over the last second, from the altitude history with the real sample times
+  altHist[histIdx] = alt; histT[histIdx] = now;
+  histIdx = (histIdx + 1) % HIST_N;
+  if (histN < HIST_N) histN++;
+  speedOk = false; downSpeed = 0;
+  if (histN >= HIST_N)                              // histIdx now points at the oldest sample
+  {
+    float dt = (now - histT[histIdx]) / 1000.0f;
+    if (dt > 0.3f) { downSpeed = (altHist[histIdx] - alt) / dt; speedOk = true; }
+  }
+  if (speedOk && downSpeed > FALL_SPEED_MPS) { if (!fastSince) fastSince = now; } else fastSince = 0;
+  bool fastFall = fastSince && now - fastSince >= FALL_SPEED_HOLD_MS;
 
   switch (flightState)
   {
     case ST_PAD:
+      maxAlt = 0;                                       // nothing has flown yet: noise must not show up as a "maximum altitude"
+      if (fabsf(alt) < GROUND_TRACK_RANGE_M)            // standing on the ground: follow the slow weather drift of the pressure
+        basePa += (pFilt - basePa) * GROUND_TRACK_ALPHA;
       if (alt > carryAlt())
       {
-        if (!carrySince) carrySince = millis();
-        if (millis() - carrySince >= CARRY_HOLD_MS)       // sustained, not a single spike
+        if (!carrySince) carrySince = now;
+        if (now - carrySince >= CARRY_HOLD_MS)            // sustained, not a single spike
         {
-          flightState = ST_CARRIED; maxAlt = alt; freeFallSince = 0; fastCount = 0;
-          Serial.printf("CARRIED: %.1f m above the pad, waiting for the release\n", alt);
+          flightState = ST_CARRIED; maxAlt = alt; freeFallSince = 0; fastSince = 0;
+          Serial.printf("CARRIED: %.1f m above the pad, waiting for the release (parachute release at %.0f m)\n", alt, releaseAlt);
         }
       }
       else carrySince = 0;
@@ -235,18 +296,36 @@ void updateFlight(float alt)
 
     case ST_CARRIED:
       // released = free fall (accelerometer) or, as a backup, a fast sustained descent (barometer)
-      if (freeFallSince && millis() - freeFallSince >= FREEFALL_MS) startFalling("free fall", alt);
-      else if (fastCount >= FALL_SPEED_HOLD && (maxAlt - alt) > FALL_MIN_DROP_M) startFalling("fast descent", alt);
+      if (freeFallSince && now - freeFallSince >= FREEFALL_MS) startFalling("free fall", alt);
+      else if (fastFall && (maxAlt - alt) > FALL_MIN_DROP_M)   startFalling("fast descent", alt);
       if (flightState != ST_FALLING) break;
-      // fall through: open at once if the release already happened at or below the release altitude
+      // fall through: the release altitude may already be reached
 
     case ST_FALLING:
-      if (autoDeploy && (maxAlt - alt) > deployLoss() && (releaseAlt <= 0 || alt <= releaseAlt))
+    {
+      bool descending = speedOk && downSpeed > MIN_DESCENT_MPS;                 // never while climbing
+      float predicted = alt - fmaxf(0.0f, downSpeed) * DEPLOY_LEAD_S;           // where we will be when the servo has moved
+      if (autoDeploy && descending && (maxAlt - alt) > deployLoss() && (releaseAlt <= 0 || predicted <= releaseAlt))
       {
-        Serial.printf("PARACHUTE: %.1f m (release altitude %.0f m)\n", alt, releaseAlt);
+        Serial.printf("PARACHUTE: %.1f m, going down %.1f m/s (release altitude %.0f m)\n", alt, downSpeed, releaseAlt);
         deployServo(releaseAlt > 0 ? "release altitude" : "released from the drone");
         flightState = ST_PARACHUTE;
       }
+      else if (speedOk && downSpeed < -FALSE_RELEASE_UP_MPS)                    // "falling" but climbing: it was a false release
+      {
+        if (!upSince) upSince = now;
+        if (now - upSince >= FALSE_RELEASE_UP_MS)
+        {
+          flightState = ST_CARRIED; freeFallSince = 0; fastSince = 0; upSince = 0;
+          Serial.println("False release (the CanSat is climbing): back to CARRIED");
+        }
+      }
+      else upSince = 0;
+      break;
+    }
+
+    case ST_SERVO_OPEN:
+      maxAlt = 0;                                       // on the ground, nothing is flying
       break;
 
     default: break;
@@ -255,17 +334,26 @@ void updateFlight(float alt)
   // landed: altitude steady while falling / under the parachute (the impact check in loop() is faster)
   if (flightState == ST_FALLING || flightState == ST_PARACHUTE)
   {
-    if (millis() - landRefMs >= 2000)
+    if (now - landRefMs >= 2000)
     {
-      landRefMs = millis();
-      if (fabsf(alt - landRef) < 1.0f && (maxAlt - alt) > landGuard()) { if (!stillSince) stillSince = millis(); }
+      landRefMs = now;
+      if (fabsf(alt - landRef) < 1.0f && (maxAlt - alt) > landGuard()) { if (!stillSince) stillSince = now; }
       else stillSince = 0;
       landRef = alt;
     }
-    if (stillSince && millis() - stillSince > LAND_STEADY_MS)
+    if (stillSince && now - stillSince > LAND_STEADY_MS)
     {
       flightState = ST_LANDED;
       Serial.println("LANDED (altitude steady): buzzer beacon on");
+    }
+    if (impactAt && now - impactAt >= IMPACT_SETTLE_MS)           // a jolt was seen: landed only if it has stopped moving
+    {
+      if (speedOk && fabsf(downSpeed) < 1.5f)
+      {
+        flightState = ST_LANDED; impactAt = 0;
+        Serial.println("LANDED (impact, then standing still): buzzer beacon on");
+      }
+      else if (now - impactAt > IMPACT_GIVEUP_MS) impactAt = 0;   // still moving: it was a shock, not the ground
     }
   }
 }
@@ -275,7 +363,18 @@ void sampleBaro()
   if (!okBmp || millis() - lastBaroMs < BARO_SAMPLE_MS) return;
   lastBaroMs = millis();
   float p = bmp.readPressure();
-  if (p < 30000 || p > 110000) return;              // reject garbage reads
+  if (p < 30000 || p > 110000)                      // garbage reading
+  {
+    if (++baroFail >= 15)                           // 1.5 s of garbage: the I2C bus may be stuck, restart it
+    {
+      baroFail = 0;
+      Wire.end(); Wire.begin(I2C_SDA, I2C_SCL); Wire.setClock(100000);
+      bmp.begin(BMP085_ULTRAHIGHRES);
+      Serial.println("BMP180: I2C restarted after repeated bad readings");
+    }
+    return;
+  }
+  baroFail = 0;
   pBuf[pIdx] = p; pIdx = (pIdx + 1) % BARO_MEDIAN_N;
   if (pCount < BARO_MEDIAN_N) pCount++;
   pFilt = medianOf(pBuf, pCount);
@@ -293,6 +392,7 @@ float averagePressure(int n)
     float p = bmp.readPressure();
     if (p > 30000 && p < 110000) v[c++] = p;
     delay(20);
+    feedLoopWDT();
   }
   if (c < 5) return 0;
   for (int i = 1; i < c; i++)
@@ -340,8 +440,8 @@ void initBaro()
 }
 
 // ---------------- Accelerometer calibration ----------------
-// Done with the CanSat standing still on the pad with the MPU6050 Z axis vertical: X and Y must read 0 and
-// Z must read exactly 1 g. The measured offsets are stored in flash and subtracted from every reading.
+// Done with the CanSat standing still in its flight position (up = Z after the MPU_MOUNT remap): X and Y must read 0
+// and Z must read exactly 1 g. The measured offsets are stored in flash and subtracted from every reading.
 float axo = 0, ayo = 0, azo = 0;
 
 bool readAccelRaw(float &x, float &y, float &z)
@@ -349,13 +449,26 @@ bool readAccelRaw(float &x, float &y, float &z)
   if (!okMpu) return false;
   int16_t rx, ry, rz;
   mpu->getAcceleration(&rx, &ry, &rz);
-  x = rx * 9.80665f / 4096.0f; y = ry * 9.80665f / 4096.0f; z = rz * 9.80665f / 4096.0f;   // +-8 g range: 4096 LSB per g
+  float fx = rx * 9.80665f / 4096.0f, fy = ry * 9.80665f / 4096.0f, fz = rz * 9.80665f / 4096.0f;   // +-8 g range: 4096 LSB per g
+#if   MPU_MOUNT == 0
+  x = fx;  y = fy;  z = fz;
+#elif MPU_MOUNT == 1
+  x = fx;  y = fz;  z = -fy;
+#elif MPU_MOUNT == 2
+  x = fx;  y = -fz; z = fy;
+#elif MPU_MOUNT == 3
+  x = fy;  y = fz;  z = fx;
+#elif MPU_MOUNT == 4
+  x = fy;  y = -fz; z = -fx;
+#else
+  x = fx;  y = -fy; z = -fz;
+#endif
   return true;
 }
 
 void loadAccelCal()
 {
-  axo = prefs.getFloat("axo", 0); ayo = prefs.getFloat("ayo", 0); azo = prefs.getFloat("azo", 0);
+  axo = prefs.getFloat("aox", 0); ayo = prefs.getFloat("aoy", 0); azo = prefs.getFloat("aoz", 0);
 }
 
 bool calibrateAccel()
@@ -368,28 +481,32 @@ bool calibrateAccel()
     float x, y, z; readAccelRaw(x, y, z);
     sx += x; sy += y; sz += z; sxx += x * x; syy += y * y; szz += z * z;
     delay(10);
+    feedLoopWDT();
   }
   float mx = sx / N, my = sy / N, mz = sz / N;
   float sd = sqrtf(fmaxf(0, (float)(sxx / N - mx * mx)) + fmaxf(0, (float)(syy / N - my * my)) + fmaxf(0, (float)(szz / N - mz * mz)));
   if (sd > 0.35f)       { Serial.printf("Accel calibration skipped: CanSat is moving (noise %.2f m/s2)\n", sd); return false; }
-  if (fabsf(mz) < 8.0f) { Serial.printf("Accel calibration skipped: MPU6050 Z axis is not vertical (az %.2f m/s2)\n", mz); return false; }
+  if (fabsf(mz) < 8.0f) { Serial.printf("Accel calibration skipped: the CanSat is not standing upright (up axis reads %.2f m/s2, MPU_MOUNT=%d)\n", mz, MPU_MOUNT); return false; }
   axo = mx; ayo = my; azo = mz - copysignf(9.80665f, mz);
-  prefs.putFloat("axo", axo); prefs.putFloat("ayo", ayo); prefs.putFloat("azo", azo);
+  prefs.putFloat("aox", axo); prefs.putFloat("aoy", ayo); prefs.putFloat("aoz", azo);
   Serial.printf("Accel calibrated: offsets x %.3f  y %.3f  z %.3f m/s2\n", axo, ayo, azo);
   return true;
 }
 
 // ---------------- Calibrate everything + re-arm for a new flight ----------------
+bool inFlight() { return flightState == ST_CARRIED || flightState == ST_FALLING || flightState == ST_PARACHUTE; }
+
 bool calibrateAll()
 {
-  if (flightState == ST_CARRIED || flightState == ST_FALLING || flightState == ST_PARACHUTE)
+  if (inFlight())
   {
     Serial.println("Calibration refused: CanSat is in flight");
     return false;
   }
   bool ok = calibrateBaro();
   calibrateAccel();
-  flightState = ST_PAD; maxAlt = 0; stillSince = 0; landRefMs = 0; freeFallSince = 0; fastCount = 0; histN = 0; carrySince = 0;
+  flightState = ST_PAD; maxAlt = 0; stillSince = 0; landRefMs = 0; freeFallSince = 0; fastSince = 0; upSince = 0;
+  histN = 0; speedOk = false; downSpeed = 0; carrySince = 0; impactAt = 0; deployMs = 0;
   deployed = false; bootDeployed = false; prefs.putBool("dep", false);
   beaconMuted = false;
   moveServo(SERVO_LOCK_ANGLE);                      // servo back to the locked position, ready for the next flight
@@ -400,15 +517,16 @@ bool calibrateAll()
 // Delete the SD log and start a new one with a fresh header (refused while the CanSat is in flight)
 bool clearSdLog()
 {
-  if (flightState == ST_CARRIED || flightState == ST_FALLING || flightState == ST_PARACHUTE)
+  if (inFlight())
   {
     Serial.println("SD clear refused: CanSat is in flight");
     return false;
   }
   if (!okSd) { Serial.println("SD clear: no SD card detected"); return false; }
-  SD.remove(SD_LOG);
-  SD.remove(SD_OLDLOG);                             // returns false if the old file does not exist: harmless
-  File f = SD.open(SD_LOG, FILE_WRITE);
+  SD.remove(sdPath);
+  SD.remove(SD_SHORT);                              // older logs; remove() just returns false if a file does not exist
+  SD.remove(SD_OLDLOG);
+  File f = SD.open(sdPath, FILE_WRITE);
   if (!f) { Serial.println("SD clear: could not create a new log file"); return false; }
   f.println(SD_HEADER);
   f.close();
@@ -418,20 +536,15 @@ bool clearSdLog()
 }
 
 // Uplink commands are JSON lines:
-//   {"r":1} relay | {"sv":90} servo angle | {"cal":1} calibrate + re-arm | {"bz":1} buzzer beacon
-//   {"sdc":1} delete the SD log | {"dep":1} deploy servo now | {"ad":0} auto deploy off, {"ad":1} on | {"tg":500} parachute release altitude in metres (0 = open right after the drop)
+//   {"cal":1} calibrate + re-arm | {"tg":800} parachute release altitude in metres above the pad (0 = open right after the drop)
+//   {"dep":1} deploy servo now | {"sv":90} servo angle | {"ad":0|1} auto release off / on | {"bz":1} buzzer beacon | {"sdc":1} delete SD log
 void handleCommand(const String &c)
 {
   JsonDocument d;
   if (deserializeJson(d, c)) return;
 
-  if (!d["r"].isNull())
-  {
-    relayState = d["r"].as<int>() ? 1 : 0;
-    digitalWrite(RELAY_PIN, relayState ? HIGH : LOW);
-  }
-  if (!d["sv"].isNull())  moveServo(d["sv"].as<int>());
-  if (!d["dep"].isNull()) deployServo("command");
+  if (!d["sv"].isNull() && manualMoveAllowed())  moveServo(d["sv"].as<int>());
+  if (!d["dep"].isNull() && manualMoveAllowed()) deployServo("command");
   if (!d["ad"].isNull())  autoDeploy = d["ad"].as<int>() != 0;
   if (!d["cal"].isNull()) calibrateAll();
   if (!d["tg"].isNull())
@@ -442,7 +555,7 @@ void handleCommand(const String &c)
       float t = d["tg"].as<float>();
       if (t > 0 && t < MIN_RELEASE_ALT_M) { t = MIN_RELEASE_ALT_M; Serial.println("Release altitude raised to the 4 m minimum (barometer noise)"); }
       releaseAlt = constrain(t, 0.0f, 10000.0f);
-      prefs.putFloat("tgt", releaseAlt);
+      prefs.putFloat("rel", releaseAlt);
       Serial.printf("Parachute release altitude set to %.0f m%s\n", releaseAlt, releaseAlt > 0 ? "" : " (off: opens right after the drop)");
     }
     else Serial.println("Release altitude change refused: the CanSat is already falling");
@@ -502,13 +615,11 @@ void setup()
   Serial2.begin(9600, SERIAL_8N1, LORA_RX, LORA_TX);      // E220
   Serial1.begin(9600, SERIAL_8N1, GPS_RX, GPS_TX);        // NEO-6M
 
-  pinMode(RELAY_PIN, OUTPUT);
-  digitalWrite(RELAY_PIN, LOW);
   pinMode(BUZZER_PIN, OUTPUT);
   digitalWrite(BUZZER_PIN, LOW);
 
   prefs.begin("cansat", false);
-  releaseAlt = prefs.getFloat("tgt", 0);
+  releaseAlt = prefs.getFloat("rel", DEFAULT_RELEASE_ALT_M);   // 800 m unless you changed it on the dashboard
 
   // If the board reset after the servo had already deployed, keep it deployed (never re-lock in flight).
   if (prefs.getBool("dep", false))
@@ -517,7 +628,7 @@ void setup()
     Serial.println("Saved state: servo already DEPLOYED.");
   }
   servo.attach(SERVO_PIN);
-  servo.write(servoAngle);
+  servo.write(servoAngle);                                // 0 deg = locked at power-on
 
   Wire.begin(I2C_SDA, I2C_SCL);
   Wire.setClock(100000);   // 100 kHz: more reliable with jumper wires
@@ -545,13 +656,16 @@ void setup()
   okSd = SD.begin(SD_CS);
   if (okSd)
   {
-    File f = SD.open(SD_LOG, FILE_APPEND);
+    File f = SD.open(sdPath, FILE_APPEND);
+    if (!f) { sdPath = SD_SHORT; f = SD.open(sdPath, FILE_APPEND); }     // the card refused the long name
     if (f)
     {
       if (f.size() == 0)
         f.println(SD_HEADER);
       f.close();
+      Serial.printf("SD log file: %s\n", sdPath.c_str());
     }
+    else { okSd = false; Serial.println("SD card found but the log file can not be opened"); }
   }
 
   delay(500);
@@ -561,12 +675,37 @@ void setup()
   Serial.println("  firmware: " FW_NAME);
   Serial.println("==============================");
   Serial.printf("BMP180:%d MPU6050:%d INA219:%d SD:%d\n", okBmp, okMpu, okIna, okSd);
-  Serial.printf("Servo %d deg (locked=%d, deploy=%d), auto deploy %s, release altitude %.0f m\n", servoAngle, SERVO_LOCK_ANGLE, SERVO_DEPLOY_ANGLE, autoDeploy ? "ON" : "OFF", releaseAlt);
+  Serial.printf("Servo %d deg (locked=%d, deploy=%d), auto release %s, parachute release altitude %.0f m\n",
+                servoAngle, SERVO_LOCK_ANGLE, SERVO_DEPLOY_ANGLE, autoDeploy ? "ON" : "OFF", releaseAlt);
   if (okBmp && okMpu && okIna) beep(1, 400); else beep(3, 120);   // boot self-test
+
+  enableLoopWDT();                                        // if loop() ever hangs for 5 s the board restarts itself
 }
+
+// Flight software state as text for the CSV (competition examples: boot, idle, launch detect, deploy ...)
+const char *stateText()
+{
+  if (millis() < 6000) return "BOOT";
+  switch (flightState)
+  {
+    case ST_PAD:        return "IDLE";
+    case ST_CARRIED:    return "LAUNCH_DETECT";      // lifted by the drone
+    case ST_FALLING:    return "RELEASED";           // dropped, falling
+    case ST_PARACHUTE:  return "DEPLOY";             // servo at 90 deg
+    case ST_LANDED:     return "LANDED";
+    default:            return "REARM_NEEDED";       // started with the servo still open
+  }
+}
+
+// last DHT11 reading: the DHT is not read while Falling (a read can block for a while and the altitude samples matter then)
+float lastDhtT = 0, lastDhtH = 0;
+unsigned long lastDhtMs = 0;
+bool dhtHave = false;
 
 void loop()
 {
+  feedLoopWDT();
+
   // feed GPS
   while (Serial1.available()) gps.encode(Serial1.read());
   sampleBaro();
@@ -582,10 +721,11 @@ void loop()
     readAccelRaw(ix, iy, iz);
     float mag = sqrtf(ix * ix + iy * iy + iz * iz);
     if (flightState == ST_CARRIED) checkFreeFall(mag);
-    else if (mag > IMPACT_G * 9.80665f && (maxAlt - baroAltitude()) > landGuard())
+    else if (mag > IMPACT_G * 9.80665f && (maxAlt - baroAltitude()) > landGuard()
+             && (!deployMs || millis() - deployMs > IMPACT_IGNORE_MS))
     {
-      flightState = ST_LANDED;
-      Serial.printf("IMPACT %.1f g: LANDED, buzzer beacon on\n", mag / 9.80665f);
+      if (!impactAt) Serial.printf("Jolt %.1f g: checking whether the CanSat has stopped\n", mag / 9.80665f);
+      impactAt = millis();
     }
   }
 
@@ -610,10 +750,16 @@ void loop()
     alt = baroAltitude();                  // metres above the pad (calibrated)
   }
 
-  float dhtT = dht.readTemperature();
-  float dhtH = dht.readHumidity();
-  bool dhtOk = !isnan(dhtT) && !isnan(dhtH);
-  if (dhtOk) { dhtT += CAL_DHT_TEMP_OFFSET_C; dhtH = constrain(dhtH + CAL_DHT_HUM_OFFSET, 0.0f, 100.0f); }
+  if (flightState != ST_FALLING)
+  {
+    float t = dht.readTemperature(), h = dht.readHumidity();
+    if (!isnan(t) && !isnan(h))
+    {
+      lastDhtT = t + CAL_DHT_TEMP_OFFSET_C; lastDhtH = constrain(h + CAL_DHT_HUM_OFFSET, 0.0f, 100.0f);
+      lastDhtMs = millis(); dhtHave = true;
+    }
+  }
+  bool dhtOk = dhtHave && millis() - lastDhtMs < 15000;
 
   int mq = analogRead(MQ_PIN);
 
@@ -635,38 +781,51 @@ void loop()
   bool altOk = gps.altitude.isValid() && gps.altitude.age() < 5000;
   bool satOk = gps.satellites.isValid();
 
-  // ---- compact JSON (short keys) for LoRa + the same fields as CSV for the SD card ----
-  char json[260], csv[220];
-  size_t jn = 0, cn = 0;
-  jn += snprintf(json, sizeof(json), "{\"n\":%lu", seq);
-  cn += snprintf(csv, sizeof(csv), "%lu,%lu", seq, millis());
+  // On the ground before the flight the altitude is 0 by definition: hide the barometer noise
+  bool onGround = (flightState == ST_PAD || flightState == ST_SERVO_OPEN);
+  float altRep = alt, vsRep = -downSpeed;
+  if (onGround)
+  {
+    if (fabsf(altRep) < GROUND_DEADBAND_M) altRep = 0;
+    if (fabsf(vsRep)  < GROUND_VS_DEADBAND) vsRep = 0;
+  }
+  float roll = 0, pitch = 0;
+  if (okMpu)
+  {
+    roll  = atan2f(ay, az) * RAD_TO_DEG;
+    pitch = atan2f(-ax, sqrtf(ay * ay + az * az)) * RAD_TO_DEG;
+  }
+  unsigned long tsec = millis() / 1000;                      // TIME STAMPING: seconds since power-on
+  bool gtOk = gps.time.isValid() && gps.time.age() < 5000;
+  long gtSec = gtOk ? gps.time.hour() * 3600L + gps.time.minute() * 60L + gps.time.second() : 0;   // GNSS TIME: UTC seconds since midnight
+
+  // ---- compact JSON (short keys) for LoRa ----
+  char json[300];
+  size_t jn = 0;
+  jn += snprintf(json, sizeof(json), "{\"n\":%lu,\"t\":%lu", seq, tsec);
   auto add = [&](const char *key, bool valid, double v, int dec)
   {
-    if (jn > sizeof(json) - 24 || cn > sizeof(csv) - 20) return;
-    if (valid)
-    {
-      jn += snprintf(json + jn, sizeof(json) - jn, ",\"%s\":%.*f", key, dec, v);
-      cn += snprintf(csv + cn, sizeof(csv) - cn, ",%.*f", dec, v);
-    }
-    else
-      cn += snprintf(csv + cn, sizeof(csv) - cn, ",");     // empty CSV cell, key omitted from JSON
+    if (!valid || jn > sizeof(json) - 24) return;            // not available: the key is simply left out
+    jn += snprintf(json + jn, sizeof(json) - jn, ",\"%s\":%.*f", key, dec, v);
   };
   add("bt", bmpOk,  bmpT,   1);
   add("p",  bmpOk,  press,  0);
-  add("a",  bmpOk,  alt,    1);
-  add("dt", dhtOk,  dhtT,   0);
-  add("h",  dhtOk,  dhtH,   0);
+  add("a",  bmpOk,  altRep, 1);
+  add("mx", bmpOk,  maxAlt, 1);                             // highest altitude so far = the drop altitude
+  add("vs", bmpOk && speedOk, vsRep, 1);                    // vertical speed, m/s, positive = up
+  add("dt", dhtOk,  lastDhtT, 0);
+  add("h",  dhtOk,  lastDhtH, 0);
   add("mq", true,   mq,     0);
   add("ax", okMpu,  ax,     2);
   add("ay", okMpu,  ay,     2);
   add("az", okMpu,  az,     2);
+  add("gt", gtOk,   gtSec,  0);
   add("la", fixOk,  fixOk ? gps.location.lat() : 0, 6);
   add("lo", fixOk,  fixOk ? gps.location.lng() : 0, 6);
-  add("ga", altOk,  altOk ? gps.altitude.meters() : 0, 0);
+  add("ga", altOk,  altOk ? gps.altitude.meters() : 0, 1);
   add("s",  satOk,  satOk ? gps.satellites.value() : 0, 0);
   add("v",  okIna,  busV,   2);
   add("i",  okIna,  mA,     0);
-  add("r",  true,   relayState, 0);
   add("sv", true,   servoAngle, 0);
   add("st", true,   flightState, 0);
   add("ad", true,   autoDeploy ? 1 : 0, 0);
@@ -680,9 +839,44 @@ void loop()
   Serial.print(" B): ");
   Serial.println(json);
 
+  // ---- the SD card row, in the competition format (resolutions as required: altitude 0.1 m, pressure 1 Pa, temperature 0.1 C,
+  //      voltage 0.01 V, GNSS latitude / longitude 0.0001 deg, GNSS altitude 0.1 m); an unavailable value is an empty cell ----
   if (okSd)
   {
-    File f = SD.open(SD_LOG, FILE_APPEND);
+    char csv[400];
+    size_t cn = 0;
+    cn += snprintf(csv, sizeof(csv), "%s,%lu,%lu", TEAM_ID, tsec, seq);          // TEAM ID, TIME STAMPING, PACKET COUNT
+    auto col = [&](bool valid, double v, int dec)
+    {
+      if (cn > sizeof(csv) - 24) return;
+      if (valid) cn += snprintf(csv + cn, sizeof(csv) - cn, ",%.*f", dec, v);
+      else       cn += snprintf(csv + cn, sizeof(csv) - cn, ",");
+    };
+    col(bmpOk, altRep, 1);                                                       // ALTITUDE (m, relative to the ground)
+    col(bmpOk, press, 0);                                                        // PRESSURE (Pa)
+    col(bmpOk, bmpT, 1);                                                         // TEMP (C)
+    col(okIna, busV, 2);                                                         // VOLTAGE (V)
+    col(gtOk, gtSec, 0);                                                         // GNSS TIME (s)
+    col(fixOk, fixOk ? gps.location.lat() : 0, 4);                               // GNSS LATITUDE
+    col(fixOk, fixOk ? gps.location.lng() : 0, 4);                               // GNSS LONGITUDE
+    col(altOk, altOk ? gps.altitude.meters() : 0, 1);                            // GNSS ALTITUDE (m)
+    col(satOk, satOk ? gps.satellites.value() : 0, 0);                           // GNSS SATS
+    col(okMpu, ax, 2); col(okMpu, ay, 2); col(okMpu, az, 2);                     // ACCEL X, Y, Z (m/s2)
+    col(okMpu, roll, 1); col(okMpu, pitch, 1);                                   // ROLL, PITCH (deg)
+    cn += snprintf(csv + cn, sizeof(csv) - cn, ",");                             // GYRO SPIN RATE: no mechanical gyro on this CanSat
+    cn += snprintf(csv + cn, sizeof(csv) - cn, ",%s", stateText());              // FLIGHT SOFTWARE STATE
+    char opt[48]; size_t on = 0;                                                 // OPTIONAL DATA: humidity and air quality
+    if (dhtOk) on += snprintf(opt + on, sizeof(opt) - on, "RH=%.0f;", lastDhtH);
+    snprintf(opt + on, sizeof(opt) - on, "AQ=%d", mq);
+    cn += snprintf(csv + cn, sizeof(csv) - cn, ",%s", opt);
+    col(dhtOk, lastDhtT, 1);                                                     // additional fields (after the required ones)
+    col(okIna, mA, 0);
+    col(bmpOk && speedOk, vsRep, 1);
+    col(bmpOk, maxAlt, 1);
+    col(true, servoAngle, 0);
+    col(true, autoDeploy ? 1 : 0, 0);
+    col(true, releaseAlt, 0);
+    File f = SD.open(sdPath, FILE_APPEND);
     if (f) { f.println(csv); f.close(); }
   }
   seq++;

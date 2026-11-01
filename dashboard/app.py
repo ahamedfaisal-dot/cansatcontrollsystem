@@ -5,11 +5,11 @@ Receiver (Glyph C6) --WiFi/HTTP--> this Flask server --SSE--> browser dashboard.
 Endpoints
   POST /api/telemetry   receiver posts one compact JSON packet from the CanSat
   GET  /api/commands    receiver polls for pending uplink commands (also its heartbeat)
-  POST /api/command     dashboard queues a command  {"relay":0|1}, {"servo":0-180}, {"cal":1} (calibrate + re-arm), {"deploy":1}, {"autodeploy":0|1}, {"buzzer":0|1}, {"release":metres, 0 = open right after the drop}, {"sdclear":1}
+  POST /api/command     dashboard queues a command  {"servo":0-180}, {"cal":1} (calibrate + re-arm), {"deploy":1}, {"autodeploy":0|1}, {"buzzer":0|1}, {"release":metres, 0 = open right after the drop}, {"sdclear":1}
   GET  /api/stream      Server-Sent Events: realtime telemetry + status
   GET  /api/history     recent packets
   GET  /api/status      link / counters
-  GET  /api/export      download the CSV log
+  GET  /api/export      download Flight_<TEAM_ID>.csv (competition format)
 """
 import csv
 import json
@@ -37,7 +37,16 @@ def no_cache(resp):
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(BASE_DIR, "logs")
 os.makedirs(LOG_DIR, exist_ok=True)
-LOG_FILE = os.path.join(LOG_DIR, f"telemetry_{datetime.now():%Y%m%d_%H%M%S}.csv")
+LOG_FILE = os.path.join(LOG_DIR, f"raw_{datetime.now():%Y%m%d_%H%M%S}.csv")    # every field, for debugging
+
+# ---- competition telemetry file: Flight_<TEAM_ID>.csv (IN-SPACe CanSat India 2026 table) ----
+TEAM_ID = os.environ.get("TEAM_ID", "CAN7USAT_048")     # our team ID (can also be set with the TEAM_ID environment variable)
+FLIGHT_NAME = f"Flight_{TEAM_ID}.csv"
+FLIGHT_FILE = os.path.join(LOG_DIR, FLIGHT_NAME)
+FLIGHT_HEADER = ("TEAM ID,TIME STAMPING,PACKET COUNT,ALTITUDE,PRESSURE,TEMP,VOLTAGE,GNSS TIME,GNSS LATITUDE,GNSS LONGITUDE,"
+                 "GNSS ALTITUDE,GNSS SATS,ACCEL X,ACCEL Y,ACCEL Z,ROLL,PITCH,GYRO SPIN RATE,FLIGHT SOFTWARE STATE,OPTIONAL DATA,"
+                 "TEMP DHT11,CURRENT MA,VERTICAL SPEED,MAX ALTITUDE,SERVO ANGLE,AUTO RELEASE,RELEASE ALTITUDE")
+STATE_TEXT = {0: "IDLE", 1: "LAUNCH_DETECT", 2: "RELEASED", 3: "DEPLOY", 4: "LANDED", 5: "REARM_NEEDED"}
 
 LINK_TIMEOUT_S = 10      # no packet for this long -> "link lost"
 RX_TIMEOUT_S = 5         # receiver not polling for this long -> "receiver offline"
@@ -48,7 +57,7 @@ KEYMAP = {
     "dt": "temp_dht", "h": "humidity", "mq": "mq135",
     "ax": "acc_x", "ay": "acc_y", "az": "acc_z",
     "la": "lat", "lo": "lon", "ga": "gps_alt", "s": "sats",
-    "v": "bus_v", "i": "current_ma", "r": "relay", "sv": "servo",
+    "v": "bus_v", "i": "current_ma", "sv": "servo", "mx": "max_alt", "vs": "vspeed", "t": "tx_time", "gt": "gnss_time",
     "st": "state", "ad": "auto_deploy", "tg": "release_alt", "sc": "sd_clears",
 }
 
@@ -57,7 +66,7 @@ history = deque(maxlen=3000)
 subscribers = set()
 RETRY_S = 4              # a command is re-sent every 4 s until the CanSat reports the new value
 # command key -> telemetry field that confirms it (None = no way to confirm, sent twice)
-ACK_FIELD = {"r": "relay", "sv": "servo", "ad": "auto_deploy", "tg": "release_alt", "dep": "servo", "sdc": "sd_clears", "cal": None, "bz": None}
+ACK_FIELD = {"sv": "servo", "ad": "auto_deploy", "tg": "release_alt", "dep": "servo", "sdc": "sd_clears", "cal": None, "bz": None}
 pending = {}             # key -> {"cmd", "expect", "tries", "max", "next", "desc"}
 state = {
     "cmd_failed": 0,
@@ -115,6 +124,67 @@ def enrich(raw):
     return p
 
 
+def fmt(p, key, dec):
+    """a number with the required resolution, or an empty cell when the CanSat did not send it"""
+    v = p.get(key)
+    if v is None:
+        return ""
+    txt = f"{v:.{dec}f}"
+    return txt[1:] if txt.startswith("-") and float(txt) == 0 else txt          # never "-0.0"
+
+
+def flight_row(p):
+    tx_time = p.get("tx_time")
+    state = p.get("state")
+    text = "" if state is None else ("BOOT" if tx_time is not None and tx_time < 6 else STATE_TEXT.get(state, str(state)))
+    opt = []
+    if p.get("humidity") is not None:
+        opt.append(f"RH={p['humidity']:.0f}")
+    if p.get("mq135") is not None:
+        opt.append(f"AQ={p['mq135']}")
+    cols = [
+        TEAM_ID,
+        "" if tx_time is None else str(int(tx_time)),                     # TIME STAMPING (s since power-on)
+        "" if p.get("seq") is None else str(int(p["seq"])),                # PACKET COUNT
+        fmt(p, "altitude", 1),                                            # ALTITUDE (m, relative to ground)
+        fmt(p, "pressure", 0),                                            # PRESSURE (Pa)
+        fmt(p, "temp_bmp", 1),                                            # TEMP (C)
+        fmt(p, "bus_v", 2),                                               # VOLTAGE (V)
+        fmt(p, "gnss_time", 0),                                           # GNSS TIME (s)
+        fmt(p, "lat", 4), fmt(p, "lon", 4),                               # GNSS LATITUDE / LONGITUDE
+        fmt(p, "gps_alt", 1),                                             # GNSS ALTITUDE (m)
+        fmt(p, "sats", 0),                                                # GNSS SATS
+        fmt(p, "acc_x", 2), fmt(p, "acc_y", 2), fmt(p, "acc_z", 2),       # ACCELEROMETER DATA (m/s2)
+        fmt(p, "roll", 1), fmt(p, "pitch", 1),                            # ... roll and pitch (deg)
+        "",                                                               # GYRO SPIN RATE (no mechanical gyro on this CanSat)
+        text,                                                             # FLIGHT SOFTWARE STATE
+        ";".join(opt),                                                    # OPTIONAL DATA
+        fmt(p, "temp_dht", 1), fmt(p, "current_ma", 0), fmt(p, "vspeed", 1), fmt(p, "max_alt", 1),
+        fmt(p, "servo", 0), fmt(p, "auto_deploy", 0), fmt(p, "release_alt", 0),
+    ]
+    return ",".join(cols)
+
+
+def log_flight(p):
+    new = not os.path.exists(FLIGHT_FILE) or os.path.getsize(FLIGHT_FILE) == 0
+    with open(FLIGHT_FILE, "a", newline="") as f:
+        if new:
+            f.write(FLIGHT_HEADER + "\n")
+        f.write(flight_row(p) + "\n")
+
+
+def archive_flight_file():
+    """keep the old file under a time-stamped name so the next flight starts a fresh Flight_<TEAM_ID>.csv"""
+    if os.path.exists(FLIGHT_FILE) and os.path.getsize(FLIGHT_FILE) > 0:
+        arch = os.path.join(LOG_DIR, f"Flight_{TEAM_ID}_archived_{datetime.now():%Y%m%d_%H%M%S}.csv")
+        os.replace(FLIGHT_FILE, arch)
+        return os.path.basename(arch)
+    return None
+
+
+archive_flight_file()          # every server start = a new flight file (the old one is kept, renamed)
+
+
 def log_csv(p):
     global csv_started
     with open(LOG_FILE, "a", newline="") as f:
@@ -152,6 +222,7 @@ def telemetry():
         state["last_packet_t"] = time.time()
         history.append(p)
         log_csv(p)
+        log_flight(p)
         for key in list(pending):
             exp = pending[key]["expect"]
             if exp:
@@ -193,9 +264,7 @@ def get_commands():
 def post_command():
     body = request.get_json(silent=True) or {}
     cmd = None
-    if "relay" in body and body["relay"] in (0, 1, True, False):
-        cmd = {"r": int(body["relay"])}
-    elif body.get("cal"):
+    if body.get("cal"):
         cmd = {"cal": 1}
     elif body.get("deploy"):
         cmd = {"dep": 1}
@@ -251,9 +320,33 @@ def get_history():
 
 @app.get("/api/export")
 def export():
+    """the competition file, named Flight_<TEAM_ID>.csv"""
+    if not os.path.exists(FLIGHT_FILE):
+        return jsonify(error="no data yet"), 404
+    with lock, open(FLIGHT_FILE, "rb") as f:                # read it fully so no file handle stays open (Windows would then block "new file")
+        data = f.read()
+    return Response(data, mimetype="text/csv", headers={"Content-Disposition": f'attachment; filename="{FLIGHT_NAME}"'})
+
+
+@app.get("/api/export_raw")
+def export_raw():
+    """every field exactly as received (for debugging)"""
     if not os.path.exists(LOG_FILE):
         return jsonify(error="no data yet"), 404
-    return send_file(LOG_FILE, as_attachment=True, download_name=os.path.basename(LOG_FILE))
+    with lock, open(LOG_FILE, "rb") as f:
+        data = f.read()
+    return Response(data, mimetype="text/csv", headers={"Content-Disposition": f'attachment; filename="{os.path.basename(LOG_FILE)}"'})
+
+
+@app.post("/api/newfile")
+def newfile():
+    """start a new Flight_<TEAM_ID>.csv; the current one is kept under an archived name"""
+    try:
+        with lock:
+            arch = archive_flight_file()
+    except OSError as e:                                    # the file is open in another program (for example Excel)
+        return jsonify(error=f"could not archive the file: {e.strerror}. Close it in the other program and try again."), 409
+    return jsonify(ok=True, archived=arch, file=FLIGHT_NAME)
 
 
 @app.get("/api/stream")
@@ -284,6 +377,6 @@ def stream():
 
 
 if __name__ == "__main__":
-    print(f"CSV log: {LOG_FILE}")
+    print(f"Competition file: {FLIGHT_FILE}\nRaw log: {LOG_FILE}")
     print("Dashboard: http://localhost:5000   (receiver must use http://<this-PC-LAN-IP>:5000)")
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), threaded=True, debug=False)
